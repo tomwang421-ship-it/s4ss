@@ -1,0 +1,577 @@
+#!/bin/sh
+set -u
+
+PATH=/bin:/sbin:/usr/bin:/usr/sbin
+export PATH
+
+STORE=/store
+RUN=/run/evolver
+QEMU=/nucleus/qemu-system-x86_64
+INNER_INITRD=/nucleus/evolver-inner.cpio.gz
+WATCHDOG_LIMIT=150
+BUILD_WATCHDOG_LIMIT=600
+BUILDER_UID=1000
+RUN_STATUS=0
+RUN_WATCHDOG=0
+RUN_LOG=
+
+say()
+{
+    echo "$*"
+}
+
+fatal()
+{
+    say "NUCLEUS_FATAL $*"
+    sync
+    poweroff -f
+    while :; do sleep 60; done
+}
+
+valid_uint()
+{
+    case "$1" in ''|*[!0-9]*) return 1 ;; *) return 0 ;; esac
+}
+
+atomic_value()
+{
+    destination="$1"
+    value="$2"
+    temporary="$destination.tmp.$$"
+    printf '%s\n' "$value" > "$temporary" || return 1
+    sync
+    mv "$temporary" "$destination"
+}
+
+history()
+{
+    printf '%s\n' "$*" >> "$STORE/history.log"
+    sync
+}
+
+read_cmdline()
+{
+    SCENARIO=pass
+    AGENT_BACKEND=pi
+    for option in $(cat /proc/cmdline); do
+        case "$option" in
+            evolver.scenario=*) SCENARIO="${option#*=}" ;;
+            evolver.watchdog=*) WATCHDOG_LIMIT="${option#*=}" ;;
+            evolver.agent=*) AGENT_BACKEND="${option#*=}" ;;
+        esac
+    done
+    case "$SCENARIO" in pass|panic|hang|corrupt|shell) ;; *) fatal "invalid-scenario=$SCENARIO" ;; esac
+    case "$AGENT_BACKEND" in auto|pi|fixture) ;; *) fatal "invalid-agent=$AGENT_BACKEND" ;; esac
+    valid_uint "$WATCHDOG_LIMIT" || fatal "invalid-watchdog=$WATCHDOG_LIMIT"
+}
+
+mount_runtime()
+{
+    mount -t devtmpfs devtmpfs /dev || fatal mount-dev
+    mount -t proc proc /proc || fatal mount-proc
+    mount -t sysfs sysfs /sys || fatal mount-sys
+    mount -t tmpfs -o size=2600m tmpfs /run || fatal mount-run
+    mkdir -p "$RUN" "$STORE" /builder
+
+    # Disk images handed to kernel 2 are mounted only while nested QEMU is not
+    # running. Loop is a module in the distribution kernel used by this build.
+    modprobe loop || fatal module-loop
+    modprobe virtio_net || fatal module-virtio-net
+    network_attempts=0
+    while test ! -d /sys/class/net/eth0; do
+        network_attempts=$((network_attempts + 1))
+        test "$network_attempts" -lt 20 || fatal missing-network-interface
+        sleep 1
+    done
+    if test -d /sys/class/net/eth0; then
+        ip link set eth0 up || fatal network-link
+        ip addr add 10.10.0.15/24 dev eth0 2>/dev/null || true
+        ip route add default via 10.10.0.2 dev eth0 2>/dev/null || true
+        mkdir -p /etc
+        printf '%s\n' 'nameserver 10.10.0.3' > /etc/resolv.conf
+        say "NUCLEUS_NETWORK interface=eth0 mode=qemu-user"
+    fi
+
+    attempts=0
+    while ! mount -t ext4 -o rw /dev/vda "$STORE"; do
+        attempts=$((attempts + 1))
+        test "$attempts" -lt 20 || fatal mount-store
+        sleep 1
+    done
+    mount -t ext4 -o ro,nodev,nosuid /dev/vdc /builder || fatal mount-builder
+}
+
+initialize_store()
+{
+    if test ! -f "$STORE/state/lkg"; then
+        say "STORE_INIT inside-kernel1=true"
+        mkdir -p "$STORE/state" "$STORE/generations/1" "$STORE/agent"
+        cp /seed/generation-1.kernel "$STORE/generations/1/kernel"
+        cp /seed/agent-memory.img "$STORE/agent/memory.img"
+        cp /seed/agent-identity "$STORE/agent/identity"
+        printf '%s\n' good > "$STORE/generations/1/status"
+        atomic_value "$STORE/state/lkg" 1 || fatal initialize-lkg
+        history "event=initialize version=1"
+    fi
+
+    LKG="$(cat "$STORE/state/lkg")"
+    valid_uint "$LKG" || fatal "invalid-lkg=$LKG"
+    test "$(cat "$STORE/generations/$LKG/status")" = good || fatal "untrusted-lkg=$LKG"
+    test -f "$STORE/generations/$LKG/kernel" || fatal "missing-kernel=$LKG"
+    test -f "$STORE/agent/memory.img" || fatal missing-agent-memory
+    test -f "$STORE/agent/identity" || fatal missing-agent-identity
+}
+
+recover_pending()
+{
+    if test -f "$STORE/state/pending"; then
+        candidate="$(cat "$STORE/state/pending")"
+        valid_uint "$candidate" || fatal "invalid-pending=$candidate"
+        say "PROBATION_INTERRUPTED candidate=$candidate"
+        restore_lkg "$candidate" interrupted
+        shutdown_system
+    fi
+}
+
+prepare_generation_devices()
+{
+    # /dev/vdb is an immutable full kernel.org source baseline supplied as
+    # virtual hardware. GNU cp preserves its holes while making the disposable
+    # writable image kernel 2 receives.
+    /usr/bin/cp --sparse=always /dev/vdb "$RUN/source.img" || fatal prepare-source
+    if test "$LKG" -gt 1; then
+        mkdir -p "$RUN/materialize-source"
+        mount -t ext4 -o loop,rw,nodev,nosuid "$RUN/source.img" \
+            "$RUN/materialize-source" || fatal materialize-mount
+        version=2
+        while test "$version" -le "$LKG"; do
+            test -f "$STORE/generations/$version/changes.tar.gz" ||
+                fatal "missing-lineage-overlay=$version"
+            tar -xzf "$STORE/generations/$version/changes.tar.gz" \
+                -C "$RUN/materialize-source" || fatal "apply-lineage=$version"
+            version=$((version + 1))
+        done
+        sync
+        umount "$RUN/materialize-source" || fatal materialize-umount
+    fi
+    cp /seed/proposal-empty.img "$RUN/proposal.img"
+    cp "$STORE/agent/memory.img" "$RUN/memory.img"
+    enforce_memory_identity "$RUN/memory.img" || fatal prepare-agent-identity
+}
+
+enforce_memory_identity()
+{
+    image="$1"
+    mkdir -p "$RUN/memory-mount"
+    mount -t ext4 -o loop,rw,nodev,nosuid,noexec "$image" "$RUN/memory-mount" || return 1
+    cat "$STORE/agent/identity" > "$RUN/memory-mount/identity" || {
+        umount "$RUN/memory-mount" 2>/dev/null || true
+        return 1
+    }
+    sync
+    umount "$RUN/memory-mount"
+}
+
+run_inner()
+{
+    version="$1"
+    mode="$2"
+    kernel="$3"
+    log="$RUN/inner-$version-$mode.log"
+    rm -f "$log" "$RUN/qemu.err"
+    : > "$log"
+
+    say "INNER_LAUNCH version=$version mode=$mode watchdog=${WATCHDOG_LIMIT}s"
+    "$QEMU" \
+        -machine microvm,accel=tcg,pcie=on,acpi=on,pic=off \
+        -cpu qemu64 \
+        -m 512M \
+        -smp 1 \
+        -nographic \
+        -monitor none \
+        -no-reboot \
+        -L /usr/share/qemu \
+        -kernel "$kernel" \
+        -initrd "$INNER_INITRD" \
+        -append "console=ttyS0 rdinit=/init quiet panic=-1 evolver.version=$version evolver.mode=$mode evolver.scenario=$SCENARIO evolver.agent=$AGENT_BACKEND" \
+        -drive "file=$RUN/source.img,format=raw,if=none,id=source,cache=unsafe" \
+        -device virtio-blk-device,drive=source \
+        -drive "file=$RUN/proposal.img,format=raw,if=none,id=proposal,cache=unsafe" \
+        -device virtio-blk-device,drive=proposal \
+        -drive "file=$RUN/memory.img,format=raw,if=none,id=memory,cache=unsafe" \
+        -device virtio-blk-device,drive=memory \
+        -netdev user,id=evolver-net \
+        -device virtio-net-device,netdev=evolver-net \
+        > "$log" 2> "$RUN/qemu.err" &
+    child=$!
+    elapsed=0
+    expired=0
+    while kill -0 "$child" 2>/dev/null; do
+        if test "$elapsed" -ge "$WATCHDOG_LIMIT"; then
+            expired=1
+            kill -KILL "$child" 2>/dev/null || true
+            break
+        fi
+        sleep 1
+        elapsed=$((elapsed + 1))
+    done
+    wait "$child"
+    status=$?
+    cat "$log"
+    if test "$expired" -eq 1; then
+        say "WATCHDOG_EXPIRED version=$version mode=$mode limit=${WATCHDOG_LIMIT}s"
+        status=124
+    fi
+    if test -s "$RUN/qemu.err"; then
+        sed 's/^/INNER_QEMU_ERROR /' "$RUN/qemu.err"
+    fi
+    RUN_STATUS="$status"
+    RUN_WATCHDOG="$expired"
+    RUN_LOG="$log"
+}
+
+run_inner_interactive()
+{
+    version="$1"
+    kernel="$2"
+    say "INNER_LAUNCH version=$version mode=shell interactive=true"
+    "$QEMU" \
+        -machine microvm,accel=tcg,pcie=on,acpi=on,pic=off \
+        -cpu qemu64 \
+        -m 512M \
+        -smp 1 \
+        -nographic \
+        -monitor none \
+        -no-reboot \
+        -L /usr/share/qemu \
+        -kernel "$kernel" \
+        -initrd "$INNER_INITRD" \
+        -append "console=ttyS0 rdinit=/init quiet panic=-1 evolver.version=$version evolver.mode=shell evolver.scenario=pass evolver.agent=$AGENT_BACKEND" \
+        -drive "file=$RUN/source.img,format=raw,if=none,id=source,cache=unsafe" \
+        -device virtio-blk-device,drive=source \
+        -drive "file=$RUN/proposal.img,format=raw,if=none,id=proposal,cache=unsafe" \
+        -device virtio-blk-device,drive=proposal \
+        -drive "file=$RUN/memory.img,format=raw,if=none,id=memory,cache=unsafe" \
+        -device virtio-blk-device,drive=memory \
+        -netdev user,id=evolver-net \
+        -device virtio-net-device,netdev=evolver-net
+    status=$?
+    say "INNER_INTERACTIVE_EXIT version=$version status=$status"
+    return "$status"
+}
+
+meta_value()
+{
+    key="$1"
+    file="$2"
+    sed -n "s/^${key}=//p" "$file"
+}
+
+valid_hash()
+{
+    case "$1" in ''|*[!0-9a-f]*) return 1 ;; esac
+    test "${#1}" -eq 64
+}
+
+safe_path()
+{
+    case "$1" in
+        ''|/*|../*|*/../*|*/..|*'//'*) return 1 ;;
+        *[!a-zA-Z0-9._/-]*) return 1 ;;
+    esac
+    return 0
+}
+
+cleanup_inspection_mounts()
+{
+    umount "$RUN/inspect-proposal" 2>/dev/null || true
+    umount "$RUN/inspect-source" 2>/dev/null || true
+}
+
+validate_proposal()
+{
+    next=$((LKG + 1))
+    mkdir -p "$RUN/inspect-proposal" "$RUN/inspect-source"
+    mount -t ext4 -o loop,ro,nodev,nosuid,noexec "$RUN/proposal.img" "$RUN/inspect-proposal" || return 1
+    mount -t ext4 -o loop,ro,nodev,nosuid,noexec "$RUN/source.img" "$RUN/inspect-source" || {
+        cleanup_inspection_mounts
+        return 1
+    }
+    proposal="$RUN/inspect-proposal"
+    if test -f "$RUN/inspect-source/Makefile"; then
+        source="$RUN/inspect-source"
+    else
+        source="$RUN/inspect-source/linux"
+    fi
+    manifest="$proposal/manifest"
+    test -f "$manifest" || { cleanup_inspection_mounts; return 1; }
+    test "$(wc -l < "$manifest")" -eq 8 || { cleanup_inspection_mounts; return 1; }
+    test "$(meta_value format "$manifest")" = 1 || { cleanup_inspection_mounts; return 1; }
+    test "$(meta_value parent "$manifest")" = "$LKG" || { cleanup_inspection_mounts; return 1; }
+    test "$(meta_value version "$manifest")" = "$next" || { cleanup_inspection_mounts; return 1; }
+    test "$(meta_value agent_id "$manifest")" = "$(cat "$STORE/agent/identity")" || {
+        cleanup_inspection_mounts; return 1;
+    }
+    count="$(meta_value changed_paths "$manifest")"
+    valid_uint "$count" || { cleanup_inspection_mounts; return 1; }
+    test "$count" -gt 0 && test "$count" -le 128 || { cleanup_inspection_mounts; return 1; }
+    test "$(meta_value build "$manifest")" = linux-bzimage || { cleanup_inspection_mounts; return 1; }
+    test "$(meta_value tests "$manifest")" = boot,userspace-workload,watchdog || {
+        cleanup_inspection_mounts; return 1;
+    }
+    declared="$(meta_value files_manifest_sha256 "$manifest")"
+    valid_hash "$declared" || { cleanup_inspection_mounts; return 1; }
+    actual="$(sha256sum "$proposal/files.sha256" | sed 's/ .*//')"
+    test "$declared" = "$actual" || { cleanup_inspection_mounts; return 1; }
+    test "$(wc -l < "$proposal/files.sha256")" -eq "$count" || {
+        cleanup_inspection_mounts; return 1;
+    }
+
+    while read -r hash path extra; do
+        test -z "${extra:-}" || { cleanup_inspection_mounts; return 1; }
+        valid_hash "$hash" || { cleanup_inspection_mounts; return 1; }
+        safe_path "$path" || { cleanup_inspection_mounts; return 1; }
+        test -f "$source/$path" || { cleanup_inspection_mounts; return 1; }
+        actual_file="$(sha256sum "$source/$path" | sed 's/ .*//')"
+        test "$hash" = "$actual_file" || { cleanup_inspection_mounts; return 1; }
+    done < "$proposal/files.sha256"
+    grep -Fxq '.evolver-version' "$proposal/changed-paths" || {
+        cleanup_inspection_mounts; return 1;
+    }
+    test "$(cat "$source/.evolver-version")" = "$next" || {
+        cleanup_inspection_mounts; return 1;
+    }
+
+    PROPOSAL_VERSION="$next"
+    PROPOSAL_HASH="$actual"
+    cp "$proposal/changed-paths" "$RUN/accepted.changed-paths"
+    cleanup_inspection_mounts
+    return 0
+}
+
+cleanup_builder()
+{
+    umount /builder/tmp 2>/dev/null || true
+    umount /builder/dev 2>/dev/null || true
+    umount /builder/work 2>/dev/null || true
+    umount "$RUN/build-source" 2>/dev/null || true
+}
+
+build_candidate()
+{
+    version="$1"
+    log="$RUN/builder-$version.log"
+    mkdir -p "$RUN/build-source"
+    mount -t ext4 -o loop,rw,nodev,nosuid "$RUN/source.img" \
+        "$RUN/build-source" || return 1
+    mount -o bind "$RUN/build-source" /builder/work || {
+        cleanup_builder
+        return 1
+    }
+    mount -o bind /dev /builder/dev || {
+        cleanup_builder
+        return 1
+    }
+    mount -t tmpfs -o size=256m,mode=1777 tmpfs /builder/tmp || {
+        cleanup_builder
+        return 1
+    }
+    rm -f "$log" "$RUN/candidate.kernel"
+
+    say "BUILD_BEGIN version=$version watchdog=${BUILD_WATCHDOG_LIMIT}s isolation=chroot-uid-$BUILDER_UID"
+    EVOLVER_CANDIDATE_VERSION="$version" EVOLVER_BUILD_JOBS=2 EVOLVER_CLEAN_BUILD=1 \
+        /nucleus/isolate /builder "$BUILDER_UID" /build-kernel > "$log" 2>&1 &
+    child=$!
+    elapsed=0
+    expired=0
+    while kill -0 "$child" 2>/dev/null; do
+        if test "$elapsed" -ge "$BUILD_WATCHDOG_LIMIT"; then
+            expired=1
+            kill -KILL "$child" 2>/dev/null || true
+            break
+        fi
+        sleep 1
+        elapsed=$((elapsed + 1))
+    done
+    wait "$child"
+    status=$?
+    cat "$log"
+    if test "$expired" -eq 1; then
+        say "BUILD_WATCHDOG_EXPIRED version=$version limit=${BUILD_WATCHDOG_LIMIT}s"
+        status=124
+    fi
+    if test "$status" -eq 0; then
+        image="$RUN/build-source/.evolver-build/arch/x86/boot/bzImage"
+        declared_file="$RUN/build-source/.evolver-build/bzImage.sha256"
+        if test ! -s "$image" || test ! -f "$declared_file"; then
+            status=68
+        else
+            declared="$(cat "$declared_file")"
+            actual="$(sha256sum "$image" | sed 's/ .*//')"
+            if ! valid_hash "$declared" || test "$declared" != "$actual"; then
+                status=69
+            else
+                cp "$image" "$RUN/candidate.kernel"
+                CANDIDATE_KERNEL_HASH="$actual"
+            fi
+        fi
+    fi
+    cleanup_builder
+    test "$status" -eq 0 || return 1
+    say "BUILD_ACCEPT version=$version kernel_sha256=$CANDIDATE_KERNEL_HASH"
+    return 0
+}
+
+install_candidate()
+{
+    version="$1"
+    temporary="$STORE/generations/.candidate-$version"
+    destination="$STORE/generations/$version"
+    test ! -e "$destination" || return 1
+    rm -rf "$temporary"
+    mkdir -p "$temporary" "$RUN/package-source"
+    mount -t ext4 -o loop,ro,nodev,nosuid,noexec "$RUN/source.img" \
+        "$RUN/package-source" || return 1
+    paths="$(cat "$RUN/accepted.changed-paths")"
+    # Paths have already passed safe_path and cannot contain whitespace.
+    tar -czf "$temporary/changes.tar.gz" -C "$RUN/package-source" $paths || {
+        umount "$RUN/package-source" 2>/dev/null || true
+        return 1
+    }
+    umount "$RUN/package-source" || return 1
+    cp "$RUN/candidate.kernel" "$temporary/kernel"
+    {
+        echo "format=1"
+        echo "version=$version"
+        echo "parent=$LKG"
+        echo "agent_id=$(cat "$STORE/agent/identity")"
+        echo "proposal_sha256=$PROPOSAL_HASH"
+        echo "kernel_sha256=$CANDIDATE_KERNEL_HASH"
+    } > "$temporary/metadata"
+    printf '%s\n' candidate > "$temporary/status"
+    sync
+    mv "$temporary" "$destination"
+    history "event=candidate-installed version=$version parent=$LKG kernel=$CANDIDATE_KERNEL_HASH"
+    say "CANDIDATE_INSTALL version=$version parent=$LKG kernel=$CANDIDATE_KERNEL_HASH"
+}
+
+promote_candidate()
+{
+    version="$1"
+    old="$LKG"
+    printf '%s\n' good > "$STORE/generations/$version/status"
+    atomic_value "$STORE/state/lkg" "$version" || fatal promote-lkg
+    rm -f "$STORE/state/pending"
+    history "event=promote old=$old new=$version"
+    LKG="$version"
+    say "PROMOTE old=$old new=$version"
+    say "EVOLVER_RESULT promoted=$version lkg=$LKG"
+}
+
+restore_lkg()
+{
+    failed="$1"
+    reason="$2"
+    if test -d "$STORE/generations/$failed"; then
+        printf '%s\n' rejected > "$STORE/generations/$failed/status"
+    fi
+    rm -f "$STORE/state/pending"
+    history "event=rollback candidate=$failed restored=$LKG reason=$reason"
+    say "ROLLBACK candidate=$failed restored=$LKG reason=$reason"
+    prepare_generation_devices
+    run_inner "$LKG" recovery "$STORE/generations/$LKG/kernel"
+    test "$RUN_WATCHDOG" -eq 0 && test "$RUN_STATUS" -eq 0 ||
+        fatal "recovery-failed=$LKG"
+    grep -Fq "GENERATION_RESTORED version=$LKG" "$RUN_LOG" ||
+        fatal "recovery-marker=$LKG"
+    say "EVOLVER_RESULT rolled-back=$failed lkg=$LKG"
+}
+
+persist_agent_memory()
+{
+    # The canonical identity is nucleus-owned. The writable disk contains Pi
+    # sessions and journal only; it cannot redefine which agent may submit.
+    enforce_memory_identity "$RUN/memory.img" || fatal persist-agent-identity
+    cp "$RUN/memory.img" "$STORE/agent/memory.img.next"
+    sync
+    mv "$STORE/agent/memory.img.next" "$STORE/agent/memory.img"
+}
+
+shutdown_system()
+{
+    say "NUCLEUS_HALT lkg=$LKG"
+    sync
+    umount /builder 2>/dev/null || true
+    umount "$STORE" 2>/dev/null || true
+    poweroff -f
+    while :; do sleep 60; done
+}
+
+main()
+{
+    say "NUCLEUS_BOOT pid=$$ authority=linux-kernel1"
+    mount_runtime
+    read_cmdline
+    initialize_store
+    recover_pending
+
+    say "LKG_SELECT version=$LKG"
+    prepare_generation_devices
+    if test "$SCENARIO" = shell; then
+        run_inner_interactive "$LKG" "$STORE/generations/$LKG/kernel" || true
+        shutdown_system
+    fi
+    run_inner "$LKG" normal "$STORE/generations/$LKG/kernel"
+    if test "$RUN_WATCHDOG" -eq 1 || test "$RUN_STATUS" -ne 0; then
+        history "event=inner-failure version=$LKG status=$RUN_STATUS"
+        say "INNER_FAILURE version=$LKG status=$RUN_STATUS"
+        shutdown_system
+    fi
+    grep -Fq "INNER_LINUX_BOOT pid=1 version=$LKG mode=normal" "$RUN_LOG" ||
+        fatal missing-inner-boot
+    grep -Fq "PI_AGENT_PROPOSE version=$((LKG + 1))" "$RUN_LOG" ||
+        fatal missing-agent-proposal
+
+    if ! validate_proposal; then
+        rejected=$((LKG + 1))
+        history "event=proposal-rejected version=$rejected parent=$LKG"
+        say "PROPOSAL_REJECT version=$rejected reason=validation"
+        restore_lkg "$rejected" validation
+        shutdown_system
+    fi
+
+    persist_agent_memory
+    history "event=proposal-accepted version=$PROPOSAL_VERSION parent=$LKG manifest=$PROPOSAL_HASH"
+    say "PROPOSAL_ACCEPT version=$PROPOSAL_VERSION parent=$LKG manifest=$PROPOSAL_HASH"
+
+    if ! build_candidate "$PROPOSAL_VERSION"; then
+        history "event=build-rejected version=$PROPOSAL_VERSION parent=$LKG"
+        say "BUILD_REJECT version=$PROPOSAL_VERSION"
+        restore_lkg "$PROPOSAL_VERSION" build
+        shutdown_system
+    fi
+    install_candidate "$PROPOSAL_VERSION" || fatal "install-candidate=$PROPOSAL_VERSION"
+    atomic_value "$STORE/state/pending" "$PROPOSAL_VERSION" || fatal pending-candidate
+    history "event=probation version=$PROPOSAL_VERSION parent=$LKG"
+    say "PROBATION_BEGIN candidate=$PROPOSAL_VERSION lkg=$LKG"
+
+    run_inner "$PROPOSAL_VERSION" probation "$RUN/candidate.kernel"
+    if test "$RUN_WATCHDOG" -eq 1; then
+        restore_lkg "$PROPOSAL_VERSION" watchdog
+    elif test "$RUN_STATUS" -ne 0; then
+        restore_lkg "$PROPOSAL_VERSION" "exit-$RUN_STATUS"
+    elif ! grep -Fq "EVOLVER_KERNEL_BOOT generation=$PROPOSAL_VERSION" "$RUN_LOG"; then
+        restore_lkg "$PROPOSAL_VERSION" missing-kernel-boot
+    elif ! grep -Fq "EVOLVER_KERNEL_READY generation=$PROPOSAL_VERSION" "$RUN_LOG"; then
+        restore_lkg "$PROPOSAL_VERSION" missing-kernel-ready
+    elif ! grep -Fq "INNER_LINUX_BOOT pid=1 version=$PROPOSAL_VERSION mode=probation" "$RUN_LOG"; then
+        restore_lkg "$PROPOSAL_VERSION" missing-userspace-boot
+    elif ! grep -Fq "PROBATION_WORKLOAD version=$PROPOSAL_VERSION ok" "$RUN_LOG"; then
+        restore_lkg "$PROPOSAL_VERSION" missing-workload
+    else
+        promote_candidate "$PROPOSAL_VERSION"
+    fi
+    shutdown_system
+}
+
+main "$@"

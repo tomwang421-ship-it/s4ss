@@ -1,0 +1,84 @@
+#!/bin/sh
+set -eu
+
+ROOT="$(CDPATH= cd -- "$(dirname "$0")/.." && pwd)"
+export EVOLVER_AGENT_BACKEND=fixture
+if test ! -r /dev/kvm || test ! -w /dev/kvm; then
+    echo "SKIP outer end-to-end runtime: /dev/kvm unavailable; TCG-inside-TCG cannot boot full Linux within the test budget"
+    exit 0
+fi
+TMP="$(mktemp -d "${TMPDIR:-/tmp}/evolver-outer-test.XXXXXX")"
+cleanup()
+{
+    rm -rf "$TMP"
+}
+trap cleanup EXIT HUP INT TERM
+
+assert_marker()
+{
+    marker="$1"
+    file="$2"
+    grep -Fq "$marker" "$file" || {
+        echo "test-outer-qemu: missing marker: $marker" >&2
+        cat "$file" >&2
+        exit 1
+    }
+}
+
+reject_marker()
+{
+    marker="$1"
+    file="$2"
+    if grep -Fq "$marker" "$file"; then
+        echo "test-outer-qemu: unexpected marker: $marker" >&2
+        cat "$file" >&2
+        exit 1
+    fi
+}
+
+timeout 900s "$ROOT/scripts/run-outer-qemu" pass > "$TMP/pass.log" 2>&1
+assert_marker "NUCLEUS_BOOT pid=1 authority=linux-kernel1" "$TMP/pass.log"
+assert_marker "STORE_INIT inside-kernel1=true" "$TMP/pass.log"
+assert_marker "LKG_SELECT version=1" "$TMP/pass.log"
+assert_marker "INNER_LAUNCH version=1 mode=normal" "$TMP/pass.log"
+assert_marker "INNER_LINUX_BOOT pid=1 version=1 mode=normal" "$TMP/pass.log"
+assert_marker "PI_AGENT_START identity=evolver-pi-0001 parent=1 successor=2 runtime=inner-linux" "$TMP/pass.log"
+assert_marker "PROPOSAL_ACCEPT version=2 parent=1" "$TMP/pass.log"
+assert_marker "BUILD_BEGIN version=2" "$TMP/pass.log"
+assert_marker "BUILD_ACCEPT version=2" "$TMP/pass.log"
+assert_marker "CANDIDATE_INSTALL version=2 parent=1" "$TMP/pass.log"
+assert_marker "PROBATION_BEGIN candidate=2 lkg=1" "$TMP/pass.log"
+assert_marker "EVOLVER_KERNEL_BOOT generation=2 behavior=0" "$TMP/pass.log"
+assert_marker "PROBATION_WORKLOAD version=2 ok" "$TMP/pass.log"
+assert_marker "PROMOTE old=1 new=2" "$TMP/pass.log"
+assert_marker "EVOLVER_RESULT promoted=2 lkg=2" "$TMP/pass.log"
+
+timeout 300s "$ROOT/scripts/run-outer-qemu" corrupt > "$TMP/corrupt.log" 2>&1
+assert_marker "PROPOSAL_REJECT version=2 reason=validation" "$TMP/corrupt.log"
+assert_marker "ROLLBACK candidate=2 restored=1 reason=validation" "$TMP/corrupt.log"
+assert_marker "GENERATION_RESTORED version=1" "$TMP/corrupt.log"
+assert_marker "EVOLVER_RESULT rolled-back=2 lkg=1" "$TMP/corrupt.log"
+reject_marker "PROPOSAL_ACCEPT version=2" "$TMP/corrupt.log"
+
+for scenario in panic hang; do
+    timeout 900s "$ROOT/scripts/run-outer-qemu" "$scenario" > "$TMP/$scenario.log" 2>&1
+    assert_marker "CANDIDATE_INSTALL version=2 parent=1" "$TMP/$scenario.log"
+    assert_marker "ROLLBACK candidate=2 restored=1" "$TMP/$scenario.log"
+    assert_marker "GENERATION_RESTORED version=1" "$TMP/$scenario.log"
+    assert_marker "EVOLVER_RESULT rolled-back=2 lkg=1" "$TMP/$scenario.log"
+    reject_marker "PROMOTE old=1 new=2" "$TMP/$scenario.log"
+done
+assert_marker "EVOLVER_KERNEL_PANIC generation=2" "$TMP/panic.log"
+assert_marker "WATCHDOG_EXPIRED version=2 mode=probation" "$TMP/hang.log"
+
+state="$TMP/persistent-state.img"
+/usr/bin/cp --sparse=always "$ROOT/dist/evolver-state.img" "$state"
+timeout 900s "$ROOT/scripts/run-outer-qemu" pass "$state" > "$TMP/persist-1.log" 2>&1
+timeout 900s "$ROOT/scripts/run-outer-qemu" pass "$state" > "$TMP/persist-2.log" 2>&1
+assert_marker "PROMOTE old=1 new=2" "$TMP/persist-1.log"
+reject_marker "STORE_INIT inside-kernel1=true" "$TMP/persist-2.log"
+assert_marker "LKG_SELECT version=2" "$TMP/persist-2.log"
+assert_marker "PI_AGENT_START identity=evolver-pi-0001 parent=2 successor=3" "$TMP/persist-2.log"
+assert_marker "PROMOTE old=2 new=3" "$TMP/persist-2.log"
+
+echo "PASS outer kernel 1: build, probation, promotion, rollback, and persistent lineage"

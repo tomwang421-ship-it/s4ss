@@ -1,0 +1,31 @@
+{
+  "providers": {
+    "evolver-test": {
+      "baseUrl": "http://10.0.2.2:18080/v1",
+      "api": "openai-completions",
+      "apiKey": "evolver-test-key",
+      "compat": {
+        "supportsDeveloperRole": false,
+        "supportsReasoningEffort": false,
+        "supportsUsageInStreaming": false,
+        "maxTokensField": "max_tokens"
+      },
+      "models": [
+        {
+          "id": "evolver-fixture",
+          "name": "Evolver test model",
+          "reasoning": false,
+          "input": ["text"],
+          "contextWindow": 32768,
+          "maxTokens": 4096,
+          "cost": {
+            "input": 0,
+            "output": 0,
+            "cacheRead": 0,
+            "cacheWrite": 0
+          }
+        }
+      ]
+    }
+  }
+}

@@ -1,0 +1,49 @@
+#!/bin/sh
+set -eu
+
+ROOT="$(CDPATH= cd -- "$(dirname "$0")/.." && pwd)"
+DOWNLOADS="$ROOT/downloads"
+BUILD="$ROOT/build"
+PI_ROOT="${EVOLVER_PI_ROOT:-$BUILD/pi-root}"
+NODE_VERSION="${EVOLVER_NODE_VERSION:-24.18.0}"
+NODE_SHA256="${EVOLVER_NODE_SHA256:-55aa7153f9d88f28d765fcdad5ae6945b5c0f98a36881703817e4c450fa76742}"
+PI_VERSION="${EVOLVER_PI_VERSION:-0.81.1}"
+NODE_ARCHIVE="$DOWNLOADS/node-v$NODE_VERSION-linux-x64.tar.xz"
+NODE_URL="https://nodejs.org/dist/v$NODE_VERSION/node-v$NODE_VERSION-linux-x64.tar.xz"
+MARKER="$PI_ROOT/.evolver-pi-runtime"
+
+expected="node=$NODE_VERSION pi=$PI_VERSION"
+if test -x "$PI_ROOT/bin/node" && test -x "$PI_ROOT/bin/pi" && \
+   test "$(cat "$MARKER" 2>/dev/null || true)" = "$expected"; then
+    echo "using real Pi runtime at $PI_ROOT"
+    exit 0
+fi
+
+mkdir -p "$DOWNLOADS" "$BUILD"
+if test ! -f "$NODE_ARCHIVE" || \
+   test "$(sha256sum "$NODE_ARCHIVE" 2>/dev/null | sed 's/ .*//')" != "$NODE_SHA256"; then
+    rm -f "$NODE_ARCHIVE" "$NODE_ARCHIVE.part"
+    echo "downloading Node.js $NODE_VERSION"
+    curl --fail --location --retry 3 --output "$NODE_ARCHIVE.part" "$NODE_URL"
+    actual="$(sha256sum "$NODE_ARCHIVE.part" | sed 's/ .*//')"
+    test "$actual" = "$NODE_SHA256" || {
+        echo "build-pi-runtime: Node checksum mismatch" >&2
+        exit 1
+    }
+    mv "$NODE_ARCHIVE.part" "$NODE_ARCHIVE"
+fi
+
+NODE_STAGE="$BUILD/node-v$NODE_VERSION-linux-x64"
+rm -rf "$NODE_STAGE" "$PI_ROOT"
+tar -xJf "$NODE_ARCHIVE" -C "$BUILD"
+mkdir -p "$PI_ROOT/bin"
+PATH="$NODE_STAGE/bin:$PATH" "$NODE_STAGE/bin/npm" install \
+    --prefix "$PI_ROOT" --ignore-scripts --omit=dev --no-audit --no-fund \
+    "@earendil-works/pi-coding-agent@$PI_VERSION"
+cp "$NODE_STAGE/bin/node" "$PI_ROOT/bin/node"
+ln -s ../node_modules/@earendil-works/pi-coding-agent/dist/cli.js "$PI_ROOT/bin/pi"
+chmod 0755 "$PI_ROOT/bin/node"
+PATH="$PI_ROOT/bin:$PATH" "$PI_ROOT/bin/pi" --version >/dev/null
+printf '%s\n' "$expected" > "$MARKER"
+echo "built real Pi $PI_VERSION runtime at $PI_ROOT"
+

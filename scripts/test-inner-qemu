@@ -1,0 +1,71 @@
+#!/bin/sh
+set -eu
+
+ROOT="$(CDPATH= cd -- "$(dirname "$0")/.." && pwd)"
+TMP="$(mktemp -d "${TMPDIR:-/tmp}/evolver-inner-test.XXXXXX")"
+
+cleanup()
+{
+    rm -rf "$TMP"
+}
+trap cleanup EXIT HUP INT TERM
+
+assert_marker()
+{
+    marker="$1"
+    file="$2"
+    grep -Fq "$marker" "$file" || {
+        echo "test-inner-qemu: missing marker: $marker" >&2
+        cat "$file" >&2
+        exit 1
+    }
+}
+
+mkdir -p "$TMP/source" "$TMP/proposal" "$TMP/memory"
+cp -a "$ROOT/fixtures/linux-source/." "$TMP/source/"
+printf '%s\n' evolver-pi-0001 > "$TMP/memory/identity"
+: > "$TMP/memory/journal"
+
+truncate -s 32M "$TMP/source.img"
+truncate -s 16M "$TMP/proposal.img"
+truncate -s 16M "$TMP/memory.img"
+mkfs.ext4 -q -F -d "$TMP/source" "$TMP/source.img"
+mkfs.ext4 -q -F -d "$TMP/proposal" "$TMP/proposal.img"
+mkfs.ext4 -q -F -d "$TMP/memory" "$TMP/memory.img"
+
+status=0
+timeout 60s "$ROOT/scripts/run-inner-qemu" \
+    "$TMP/source.img" "$TMP/proposal.img" "$TMP/memory.img" normal pass \
+    > "$TMP/inner.log" 2>&1 || status=$?
+if test "$status" -ne 0; then
+    echo "test-inner-qemu: inner QEMU failed with status $status" >&2
+    cat "$TMP/inner.log" >&2
+    exit 1
+fi
+
+assert_marker "INNER_LINUX_BOOT pid=1 version=1 mode=normal" "$TMP/inner.log"
+assert_marker "INNER_NETWORK interface=eth0 mode=qemu-user" "$TMP/inner.log"
+assert_marker "EVOLVER_KERNEL_BOOT generation=1 behavior=0" "$TMP/inner.log"
+assert_marker "EVOLVER_KERNEL_READY generation=1" "$TMP/inner.log"
+assert_marker "EVOLVER_UI ready kernel=inner-linux version=1 shell=/bin/sh" "$TMP/inner.log"
+assert_marker "PI_AGENT_START identity=evolver-pi-0001 parent=1 successor=2 runtime=inner-linux" "$TMP/inner.log"
+assert_marker "PI_AGENT_BACKEND backend=deterministic-fixture" "$TMP/inner.log"
+assert_marker "PI_AGENT_PROPOSE version=2 changed_paths=2" "$TMP/inner.log"
+assert_marker "INNER_HALT version=1" "$TMP/inner.log"
+
+debugfs -R 'cat /linux/kernel/evolver_workload.c' "$TMP/source.img" \
+    > "$TMP/evolver_workload.c" 2>/dev/null
+debugfs -R 'cat /manifest' "$TMP/proposal.img" > "$TMP/manifest" 2>/dev/null
+debugfs -R 'cat /files.sha256' "$TMP/proposal.img" > "$TMP/files.sha256" 2>/dev/null
+debugfs -R 'cat /journal' "$TMP/memory.img" > "$TMP/journal" 2>/dev/null
+
+assert_marker "#define EVOLVER_GENERATION 2" "$TMP/evolver_workload.c"
+assert_marker "parent=1" "$TMP/manifest"
+assert_marker "version=2" "$TMP/manifest"
+assert_marker "agent_id=evolver-pi-0001" "$TMP/manifest"
+assert_marker "build=linux-bzimage" "$TMP/manifest"
+assert_marker "kernel/evolver_workload.c" "$TMP/files.sha256"
+assert_marker ".evolver-version" "$TMP/files.sha256"
+assert_marker "parent=1 successor=2 scenario=pass" "$TMP/journal"
+
+echo "PASS inner Linux booted; in-guest agent mutated source and persisted a hashed proposal"

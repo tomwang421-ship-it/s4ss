@@ -1,0 +1,37 @@
+#!/bin/sh
+set -eu
+
+PATH=/bin:/sbin:/usr/bin
+export PATH
+
+fatal()
+{
+    echo "BUILDER_VM_FATAL $*"
+    sync
+    poweroff -f
+    while :; do sleep 60; done
+}
+
+mount -t devtmpfs devtmpfs /dev || fatal mount-dev
+mount -t proc proc /proc || fatal mount-proc
+mount -t sysfs sysfs /sys || fatal mount-sys
+mkdir -p /source /builder
+mount -t ext4 -o rw,nodev,nosuid /dev/vda /source || fatal mount-source
+mount -t ext4 -o ro,nodev,nosuid /dev/vdb /builder || fatal mount-toolchain
+mount -o bind /source /builder/work || fatal bind-source
+mount -o bind /dev /builder/dev || fatal bind-dev
+mount -t tmpfs -o size=256m,mode=1777 tmpfs /builder/tmp || fatal mount-tmp
+
+echo "BUILDER_VM_BOOT pid=$$"
+EVOLVER_CANDIDATE_VERSION=1 EVOLVER_BUILD_JOBS=2 EVOLVER_CLEAN_BUILD=0 \
+    /isolate /builder 1000 /build-kernel || fatal compile
+
+sync
+umount /builder/tmp || fatal umount-tmp
+umount /builder/dev || fatal umount-dev
+umount /builder/work || fatal umount-work
+umount /builder || fatal umount-toolchain
+umount /source || fatal umount-source
+echo "BUILDER_VM_HALT result=success"
+poweroff -f
+while :; do sleep 60; done

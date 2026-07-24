@@ -1,0 +1,51 @@
+#!/bin/sh
+set -eu
+
+ROOT="$(CDPATH= cd -- "$(dirname "$0")/.." && pwd)"
+SOURCE="${EVOLVER_LINUX_SOURCE:-$ROOT/build/linux-source}"
+OUTPUT="${EVOLVER_LINUX_BUILD:-$SOURCE/.evolver-build}"
+JOBS="${EVOLVER_BUILD_JOBS:-$(getconf _NPROCESSORS_ONLN 2>/dev/null || echo 2)}"
+CC="${EVOLVER_CC:-/usr/bin/gcc}"
+
+test -f "$SOURCE/Makefile" || { echo "build-seed-kernel: missing Linux source" >&2; exit 1; }
+test -x "$CC" || { echo "build-seed-kernel: compiler not executable: $CC" >&2; exit 1; }
+case "$JOBS" in ''|*[!0-9]*) echo "build-seed-kernel: invalid job count" >&2; exit 64 ;; esac
+
+if test -f "$ROOT/dist/evolver-seed-kernel" && \
+   test -f "$ROOT/dist/evolver-seed-vmlinux" && \
+   test -f "$OUTPUT/arch/x86/boot/bzImage" && \
+   test "$ROOT/dist/evolver-seed-kernel" -nt "$ROOT/kernel/evolver_workload.c" && \
+   test "$ROOT/dist/evolver-seed-kernel" -nt "$ROOT/kernel/evolver.config" && \
+   test "$ROOT/dist/evolver-seed-kernel" -nt "$0"; then
+    echo "using real Linux bzImage at $ROOT/dist/evolver-seed-kernel"
+    exit 0
+fi
+
+rm -rf "$OUTPUT"
+mkdir -p "$OUTPUT" "$ROOT/dist"
+make -s -C "$SOURCE" O="$OUTPUT" CC="$CC" HOSTCC="$CC" tinyconfig
+
+enable=
+disable=
+while IFS= read -r option; do
+    case "$option" in
+        CONFIG_*=y) enable="$enable ${option%%=*}" ;;
+        CONFIG_*=n) disable="$disable ${option%%=*}" ;;
+        ''|'#'*) ;;
+        *) echo "build-seed-kernel: unsupported config line: $option" >&2; exit 1 ;;
+    esac
+done < "$ROOT/kernel/evolver.config"
+for option in $enable; do
+    "$SOURCE/scripts/config" --file "$OUTPUT/.config" --enable "${option#CONFIG_}"
+done
+for option in $disable; do
+    "$SOURCE/scripts/config" --file "$OUTPUT/.config" --disable "${option#CONFIG_}"
+done
+make -s -C "$SOURCE" O="$OUTPUT" CC="$CC" HOSTCC="$CC" olddefconfig
+make -s -C "$SOURCE" O="$OUTPUT" CC="$CC" HOSTCC="$CC" -j "$JOBS" bzImage
+
+cp "$OUTPUT/arch/x86/boot/bzImage" "$ROOT/dist/evolver-seed-kernel"
+objcopy --strip-debug "$OUTPUT/vmlinux" "$ROOT/dist/evolver-seed-vmlinux"
+cp "$OUTPUT/.config" "$ROOT/dist/evolver-seed-kernel.config"
+echo "built real Linux images (bzImage artifact + PVH runner):"
+du -h "$ROOT/dist/evolver-seed-kernel" "$ROOT/dist/evolver-seed-vmlinux"

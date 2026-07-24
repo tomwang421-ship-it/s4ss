@@ -1,0 +1,35 @@
+#!/bin/sh
+set -eu
+
+ROOT="$(CDPATH= cd -- "$(dirname "$0")/.." && pwd)"
+VERSION="${EVOLVER_LINUX_VERSION:-6.12.96}"
+EXPECTED="${EVOLVER_LINUX_SHA256:-7d2e1b5d5ab36b3a01856e71782dad2a54e634fb2b37c0a42998def3bbf957c1}"
+URL="${EVOLVER_LINUX_URL:-https://cdn.kernel.org/pub/linux/kernel/v6.x/linux-$VERSION.tar.xz}"
+DEST="$ROOT/downloads/linux-$VERSION.tar.xz"
+
+case "$VERSION" in ''|*[!0-9.]*|.*|*.) echo "fetch-linux: unsafe version: $VERSION" >&2; exit 64 ;; esac
+case "$EXPECTED" in ''|*[!0-9a-f]*) echo "fetch-linux: invalid sha256" >&2; exit 64 ;; esac
+test "${#EXPECTED}" -eq 64 || { echo "fetch-linux: invalid sha256 length" >&2; exit 64; }
+command -v curl >/dev/null 2>&1 || { echo "fetch-linux: curl is required" >&2; exit 1; }
+
+mkdir -p "$ROOT/downloads"
+if test -f "$DEST"; then
+    actual="$(sha256sum "$DEST" | sed 's/ .*//')"
+    if test "$actual" = "$EXPECTED"; then
+        echo "using verified $DEST"
+        exit 0
+    fi
+    echo "fetch-linux: removing checksum-mismatched partial download" >&2
+    rm -f "$DEST"
+fi
+
+echo "downloading Linux $VERSION from kernel.org"
+curl --fail --location --retry 3 --continue-at - --output "$DEST.part" "$URL"
+actual="$(sha256sum "$DEST.part" | sed 's/ .*//')"
+test "$actual" = "$EXPECTED" || {
+    echo "fetch-linux: checksum mismatch: expected $EXPECTED, got $actual" >&2
+    exit 1
+}
+mv "$DEST.part" "$DEST"
+echo "verified sha256=$EXPECTED"
+

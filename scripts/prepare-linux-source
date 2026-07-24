@@ -1,0 +1,39 @@
+#!/bin/sh
+set -eu
+
+ROOT="$(CDPATH= cd -- "$(dirname "$0")/.." && pwd)"
+VERSION="${EVOLVER_LINUX_VERSION:-6.12.96}"
+ARCHIVE="${EVOLVER_LINUX_ARCHIVE:-$ROOT/downloads/linux-$VERSION.tar.xz}"
+SOURCE="${EVOLVER_LINUX_SOURCE:-$ROOT/build/linux-source}"
+
+test -f "$ARCHIVE" || { echo "prepare-linux-source: missing $ARCHIVE" >&2; exit 1; }
+if test -f "$SOURCE/Makefile" && \
+   test "$(cat "$SOURCE/.evolver-upstream" 2>/dev/null || true)" = "$VERSION" && \
+   cmp -s "$ROOT/kernel/evolver_workload.c" "$SOURCE/kernel/evolver_workload.c" && \
+   grep -Fq 'obj-y += evolver_workload.o' "$SOURCE/kernel/Makefile"; then
+    if ! cmp -s "$ROOT/inner/agent/pi-evolve" "$SOURCE/.evolver/harness/pi-evolve"; then
+        mkdir -p "$SOURCE/.evolver/harness"
+        cp "$ROOT/inner/agent/pi-evolve" "$SOURCE/.evolver/harness/pi-evolve"
+        chmod 0755 "$SOURCE/.evolver/harness/pi-evolve"
+    fi
+    echo "using prepared full Linux source at $SOURCE"
+    exit 0
+fi
+rm -rf "$SOURCE"
+mkdir -p "$SOURCE"
+tar -xJf "$ARCHIVE" --strip-components=1 -C "$SOURCE"
+test -f "$SOURCE/Makefile" && test -f "$SOURCE/kernel/Makefile" || {
+    echo "prepare-linux-source: archive is not a Linux source tree" >&2
+    exit 1
+}
+
+cp "$ROOT/kernel/evolver_workload.c" "$SOURCE/kernel/evolver_workload.c"
+mkdir -p "$SOURCE/.evolver/harness"
+cp "$ROOT/inner/agent/pi-evolve" "$SOURCE/.evolver/harness/pi-evolve"
+chmod 0755 "$SOURCE/.evolver/harness/pi-evolve"
+if ! grep -Fq 'obj-y += evolver_workload.o' "$SOURCE/kernel/Makefile"; then
+    printf '\n# Evolver built-in probation marker\nobj-y += evolver_workload.o\n' >> "$SOURCE/kernel/Makefile"
+fi
+printf '%s\n' 1 > "$SOURCE/.evolver-version"
+printf '%s\n' "$VERSION" > "$SOURCE/.evolver-upstream"
+echo "prepared full Linux source at $SOURCE"

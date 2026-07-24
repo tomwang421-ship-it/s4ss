@@ -1,0 +1,134 @@
+#!/bin/sh
+set -eu
+
+ROOT="$(CDPATH= cd -- "$(dirname "$0")/.." && pwd)"
+BUILD="$ROOT/build"
+TOOL_ROOT="$BUILD/toolchain-root"
+OUTPUT="${EVOLVER_TOOLCHAIN_IMAGE:-$ROOT/dist/evolver-toolchain.img}"
+BUSYBOX="${EVOLVER_BUSYBOX:-/usr/lib/initcpio/busybox}"
+SIZE="${EVOLVER_TOOLCHAIN_IMAGE_SIZE:-1200M}"
+
+copy_at_path()
+{
+    source="$1"
+    destination="$TOOL_ROOT$source"
+    mkdir -p "$(dirname "$destination")"
+    cp -L "$source" "$destination"
+}
+
+copy_dependencies()
+{
+    binary="$1"
+    ldd "$binary" | awk '
+        /=> \// { for (i = 1; i <= NF; ++i) if ($i ~ /^\//) print $i }
+        /^\// { print $1 }
+    ' | sort -u | while IFS= read -r dependency; do
+        test -n "$dependency" && copy_at_path "$dependency"
+    done
+}
+
+if test -f "$OUTPUT" && test "$OUTPUT" -nt "$ROOT/builder/build-kernel" && \
+   test "$OUTPUT" -nt "$ROOT/dist/evolver-seed-kernel.config" && \
+   test "$OUTPUT" -nt "$ROOT/dist/evolver-seed-kernel" && \
+   test "$OUTPUT" -nt "$0" && \
+   debugfs -R 'stat /seed-build-cache/arch/x86/boot/bzImage' "$OUTPUT" 2>/dev/null | grep -q '^Inode:'; then
+    echo "using builder toolchain image at $OUTPUT"
+    exit 0
+fi
+
+rm -rf "$TOOL_ROOT"
+mkdir -p "$TOOL_ROOT/bin" "$TOOL_ROOT/usr/bin" "$TOOL_ROOT/usr/lib" "$TOOL_ROOT/etc"
+mkdir -p "$TOOL_ROOT/lib" "$TOOL_ROOT/lib64" "$TOOL_ROOT/tmp" "$TOOL_ROOT/work" "$TOOL_ROOT/dev"
+chmod 1777 "$TOOL_ROOT/tmp"
+
+cp "$BUSYBOX" "$TOOL_ROOT/bin/busybox"
+chmod 0755 "$TOOL_ROOT/bin/busybox"
+copy_dependencies "$BUSYBOX"
+for applet in sh awk basename cat chmod cmp cp cut date dd dirname echo env expr \
+    find grep gzip head install ln ls mkdir mktemp mv printf pwd readlink realpath rm \
+    rmdir sed sha256sum sleep sort stat sync tail test true false touch tr uname uniq wc whoami \
+    diff xargs; do
+    if "$BUSYBOX" --list | grep -Fxq "$applet"; then
+        ln -s busybox "$TOOL_ROOT/bin/$applet"
+    else
+        binary="$(command -v "$applet" 2>/dev/null || true)"
+        test -n "$binary" || { echo "build-toolchain-image: missing $applet" >&2; exit 1; }
+        copy_at_path "$binary"
+        copy_dependencies "$binary"
+    fi
+done
+printf '%s\n' 'builder:x:1000:1000:Evolver Builder:/tmp:/bin/sh' > "$TOOL_ROOT/etc/passwd"
+printf '%s\n' 'builder:x:1000:' > "$TOOL_ROOT/etc/group"
+
+for name in gcc as ld ar nm objcopy objdump readelf size strip make flex bison \
+    bc perl m4 openssl pkg-config lz4 lz4c id; do
+    if test "$name" = gcc; then
+        binary=/usr/bin/gcc
+    else
+        binary="$(command -v "$name" 2>/dev/null || true)"
+    fi
+    test -n "$binary" || { echo "build-toolchain-image: missing $name" >&2; exit 1; }
+    copy_at_path "$binary"
+    copy_dependencies "$binary"
+    if test "$binary" != "/usr/bin/$name"; then
+        ln -s "$binary" "$TOOL_ROOT/usr/bin/$name"
+    fi
+done
+
+gcc_dir="$(/usr/bin/gcc -print-file-name=plugin | sed 's,/plugin$,,' )"
+test -d "$gcc_dir" || { echo "build-toolchain-image: GCC support directory missing" >&2; exit 1; }
+mkdir -p "$TOOL_ROOT$gcc_dir"
+cp -a "$gcc_dir/." "$TOOL_ROOT$gcc_dir/"
+find "$gcc_dir" -maxdepth 1 -type f -perm -u+x | while IFS= read -r helper; do
+    copy_dependencies "$helper"
+done
+
+cp -a /usr/include "$TOOL_ROOT/usr/"
+for path in /usr/lib/crt*.o /usr/lib/Scrt1.o /usr/lib/gcrt1.o \
+    /usr/lib/libgcc_s.so.1 /usr/lib/libc.so /usr/lib/libc_nonshared.a \
+    /usr/lib/ld-linux-x86-64.so.2 /usr/lib/libpthread.a \
+    /usr/lib/libpthread.so.0 /usr/lib/libelf.so /usr/lib/libelf.so.1 \
+    /usr/lib/libelf-0.195.so \
+    /usr/lib/libm.so /usr/lib/libdl.so /usr/lib/librt.so; do
+    test -e "$path" && copy_at_path "$path"
+done
+copy_dependencies /usr/lib/libelf.so.1
+if test -d /usr/lib/perl5/5.42/core_perl; then
+    mkdir -p "$TOOL_ROOT/usr/lib/perl5/5.42/core_perl"
+    tar -C /usr/lib/perl5/5.42/core_perl -cf - . | \
+        tar -C "$TOOL_ROOT/usr/lib/perl5/5.42/core_perl" --no-same-permissions -xf -
+fi
+if test -d /usr/share/perl5/core_perl; then
+    mkdir -p "$TOOL_ROOT/usr/share/perl5/core_perl"
+    tar -C /usr/share/perl5/core_perl -cf - . | \
+        tar -C "$TOOL_ROOT/usr/share/perl5/core_perl" --no-same-permissions -xf -
+fi
+for share in /usr/share/bison /usr/share/flex; do
+    if test -d "$share"; then
+        destination="$TOOL_ROOT/usr/share/$(basename "$share")"
+        mkdir -p "$destination"
+        tar -C "$share" -cf - . | tar -C "$destination" --no-same-permissions -xf -
+    fi
+done
+for link in lex yacc; do
+    target="$(readlink -f "/usr/bin/$link")"
+    test -n "$target" && ln -s "$(basename "$target")" "$TOOL_ROOT/usr/bin/$link"
+done
+
+cp "$ROOT/builder/build-kernel" "$TOOL_ROOT/build-kernel"
+chmod 0755 "$TOOL_ROOT/build-kernel"
+test -f "$ROOT/build/linux-source/.evolver-build/arch/x86/boot/bzImage" || {
+    echo "build-toolchain-image: trusted seed build cache is missing" >&2
+    exit 1
+}
+mkdir -p "$TOOL_ROOT/seed-build-cache"
+cp -a "$ROOT/build/linux-source/.evolver-build/." "$TOOL_ROOT/seed-build-cache/"
+
+mkdir -p "$(dirname "$OUTPUT")"
+temporary="$OUTPUT.next"
+rm -f "$temporary"
+truncate -s "$SIZE" "$temporary"
+mkfs.ext4 -q -F -L EVOLVER_TOOLCHAIN -d "$TOOL_ROOT" "$temporary"
+mv "$temporary" "$OUTPUT"
+echo "built isolated builder toolchain device:"
+du -h "$OUTPUT"

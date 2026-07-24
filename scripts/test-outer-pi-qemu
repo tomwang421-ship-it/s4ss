@@ -1,0 +1,72 @@
+#!/bin/sh
+set -eu
+
+ROOT="$(CDPATH= cd -- "$(dirname "$0")/.." && pwd)"
+if test ! -r /dev/kvm || test ! -w /dev/kvm; then
+    echo "SKIP real-Pi outer lifecycle: /dev/kvm unavailable"
+    exit 0
+fi
+TMP="$(mktemp -d "${TMPDIR:-/tmp}/evolver-outer-pi.XXXXXX")"
+SERVER_PID=
+cleanup()
+{
+    if test -n "$SERVER_PID"; then
+        kill "$SERVER_PID" 2>/dev/null || true
+        wait "$SERVER_PID" 2>/dev/null || true
+    fi
+    rm -rf "$TMP"
+}
+trap cleanup EXIT HUP INT TERM
+
+assert_marker()
+{
+    marker="$1"
+    file="$2"
+    grep -Fq "$marker" "$file" || {
+        echo "test-outer-pi-qemu: missing marker: $marker" >&2
+        cat "$file" >&2
+        test ! -f "$TMP/model.log" || cat "$TMP/model.log" >&2
+        exit 1
+    }
+}
+
+mkdir -p "$TMP/pi"
+cp -a "$ROOT/tests/pi-memory/pi/." "$TMP/pi/"
+sed -i 's/10\.0\.2\.2/10.10.0.2/g' "$TMP/pi/models.json" "$TMP/pi/health-url"
+EVOLVER_PI_CONFIG="$TMP/pi" "$ROOT/scripts/build-system" > "$TMP/build-system.log" 2>&1
+
+python3 "$ROOT/tests/mock_openai.py" --port 18080 > "$TMP/model.log" 2>&1 &
+SERVER_PID=$!
+attempts=0
+until curl --fail --silent http://127.0.0.1:18080/health >/dev/null; do
+    attempts=$((attempts + 1))
+    test "$attempts" -lt 50 || {
+        echo "test-outer-pi-qemu: mock model failed to start" >&2
+        cat "$TMP/model.log" >&2
+        exit 1
+    }
+    sleep 1
+done
+
+status=0
+EVOLVER_AGENT_BACKEND=pi timeout 900s "$ROOT/scripts/run-outer-qemu" pass \
+    > "$TMP/outer.log" 2>&1 || status=$?
+if test "$status" -ne 0; then
+    echo "test-outer-pi-qemu: outer QEMU failed with status $status" >&2
+    cat "$TMP/outer.log" >&2
+    cat "$TMP/model.log" >&2
+    exit 1
+fi
+
+assert_marker "NUCLEUS_BOOT pid=1 authority=linux-kernel1" "$TMP/outer.log"
+assert_marker "PI_AGENT_BACKEND backend=pi provider=evolver-test model=evolver-fixture" "$TMP/outer.log"
+assert_marker "PI_MODEL_NETWORK ready=true" "$TMP/outer.log"
+assert_marker "PI_AGENT_PROPOSE version=2 changed_paths=2" "$TMP/outer.log"
+assert_marker "BUILD_ACCEPT version=2" "$TMP/outer.log"
+assert_marker "PROBATION_WORKLOAD version=2 ok" "$TMP/outer.log"
+assert_marker "PROMOTE old=1 new=2" "$TMP/outer.log"
+assert_marker "EVOLVER_RESULT promoted=2 lkg=2" "$TMP/outer.log"
+assert_marker "MOCK_REQUEST phase=tool model=evolver-fixture" "$TMP/model.log"
+assert_marker "MOCK_REQUEST phase=final model=evolver-fixture" "$TMP/model.log"
+
+echo "PASS real Pi in kernel 2 drove kernel 1 build, probation, and LKG promotion"

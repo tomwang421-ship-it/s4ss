@@ -1,0 +1,60 @@
+#!/bin/sh
+set -eu
+
+ROOT="$(CDPATH= cd -- "$(dirname "$0")/.." && pwd)"
+SOURCE_TREE="${EVOLVER_LINUX_SOURCE:-$ROOT/build/linux-source}"
+TMP="$(mktemp -d "${TMPDIR:-/tmp}/evolver-full-source.XXXXXX")"
+cleanup()
+{
+    rm -rf "$TMP"
+}
+trap cleanup EXIT HUP INT TERM
+
+test -f "$SOURCE_TREE/Makefile" && test -f "$SOURCE_TREE/Kconfig" || {
+    echo "test-full-source-agent: missing prepared Linux source" >&2
+    exit 1
+}
+
+assert_marker()
+{
+    marker="$1"
+    file="$2"
+    grep -Fq "$marker" "$file" || {
+        echo "test-full-source-agent: missing marker: $marker" >&2
+        cat "$file" >&2
+        exit 1
+    }
+}
+
+mkdir -p "$TMP/proposal" "$TMP/memory"
+printf '%s\n' evolver-pi-0001 > "$TMP/memory/identity"
+: > "$TMP/memory/journal"
+
+# The image is sparse; only the real kernel.org source consumes host space.
+truncate -s 2300M "$TMP/source.img"
+truncate -s 16M "$TMP/proposal.img"
+truncate -s 16M "$TMP/memory.img"
+mkfs.ext4 -q -F -d "$SOURCE_TREE" "$TMP/source.img"
+mkfs.ext4 -q -F -d "$TMP/proposal" "$TMP/proposal.img"
+mkfs.ext4 -q -F -d "$TMP/memory" "$TMP/memory.img"
+
+status=0
+timeout 90s "$ROOT/scripts/run-inner-qemu" \
+    "$TMP/source.img" "$TMP/proposal.img" "$TMP/memory.img" normal pass \
+    > "$TMP/inner.log" 2>&1 || status=$?
+if test "$status" -ne 0; then
+    echo "test-full-source-agent: QEMU failed with status $status" >&2
+    cat "$TMP/inner.log" >&2
+    exit 1
+fi
+
+assert_marker "PI_SOURCE kind=kernel.org root=/source" "$TMP/inner.log"
+assert_marker "INNER_NETWORK interface=eth0 mode=qemu-user" "$TMP/inner.log"
+assert_marker "PI_AGENT_PROPOSE version=2 changed_paths=2" "$TMP/inner.log"
+debugfs -R 'cat /kernel/evolver_workload.c' "$TMP/source.img" \
+    > "$TMP/evolver_workload.c" 2>/dev/null
+debugfs -R 'cat /manifest' "$TMP/proposal.img" > "$TMP/manifest" 2>/dev/null
+assert_marker "#define EVOLVER_GENERATION 2" "$TMP/evolver_workload.c"
+assert_marker "build=linux-bzimage" "$TMP/manifest"
+
+echo "PASS Pi harness ran inside Linux against the complete kernel.org source tree"

@@ -1,0 +1,134 @@
+#!/bin/sh
+set -eu
+
+ROOT="$(CDPATH= cd -- "$(dirname "$0")/.." && pwd)"
+BUILD="$ROOT/build"
+DIST="$ROOT/dist"
+INNER_ROOT="$BUILD/inner-root"
+BUSYBOX="${EVOLVER_BUSYBOX:-/usr/lib/initcpio/busybox}"
+CPIO="${EVOLVER_CPIO:-cpio}"
+if test -d "$BUILD/pi-root"; then
+    default_pi_root="$BUILD/pi-root"
+else
+    default_pi_root=
+fi
+PI_ROOT="${EVOLVER_PI_ROOT:-$default_pi_root}"
+
+require_file()
+{
+    test -f "$1" || {
+        echo "build-inner-initramfs: missing file: $1" >&2
+        exit 1
+    }
+}
+
+require_command()
+{
+    command -v "$1" >/dev/null 2>&1 || {
+        echo "build-inner-initramfs: missing command: $1" >&2
+        exit 1
+    }
+}
+
+copy_at_path()
+{
+    root="$1"
+    source="$2"
+    destination="$root$source"
+    mkdir -p "$(dirname "$destination")"
+    cp -L "$source" "$destination"
+}
+
+copy_dependencies()
+{
+    root="$1"
+    binary="$2"
+    ldd "$binary" | awk '
+        /=> \// { for (i = 1; i <= NF; ++i) if ($i ~ /^\//) print $i }
+        /^\// { print $1 }
+    ' | sort -u | while IFS= read -r dependency; do
+        test -n "$dependency" && copy_at_path "$root" "$dependency"
+    done
+}
+
+require_file "$BUSYBOX"
+require_command "$CPIO"
+require_command gzip
+require_command ldd
+
+rm -rf "$INNER_ROOT"
+mkdir -p "$INNER_ROOT/bin" "$INNER_ROOT/sbin" "$INNER_ROOT/dev"
+mkdir -p "$INNER_ROOT/proc" "$INNER_ROOT/sys" "$INNER_ROOT/tmp"
+mkdir -p "$INNER_ROOT/source" "$INNER_ROOT/proposal" "$INNER_ROOT/memory"
+mkdir -p "$INNER_ROOT/agent" "$INNER_ROOT/etc" "$DIST"
+
+cp "$BUSYBOX" "$INNER_ROOT/bin/busybox"
+chmod 0755 "$INNER_ROOT/bin/busybox"
+copy_dependencies "$INNER_ROOT" "$BUSYBOX"
+for applet in sh cat chmod cp echo env grep ip mkdir mv poweroff printf rm sed \
+    sha256sum sleep sync test; do
+    ln -s busybox "$INNER_ROOT/bin/$applet"
+done
+
+# Arch's initcpio BusyBox intentionally omits mount, so ship util-linux mount.
+MOUNT="$(command -v mount)"
+UMOUNT="$(command -v umount)"
+copy_at_path "$INNER_ROOT" "$MOUNT"
+copy_at_path "$INNER_ROOT" "$UMOUNT"
+copy_dependencies "$INNER_ROOT" "$MOUNT"
+copy_dependencies "$INNER_ROOT" "$UMOUNT"
+ln -s "$MOUNT" "$INNER_ROOT/bin/mount"
+ln -s "$UMOUNT" "$INNER_ROOT/bin/umount"
+
+# QEMU microvm exposes its disks through virtio-mmio. Include the module for
+# distribution kernels; the eventual reproducible Evolver config builds it in.
+require_command modinfo
+KMOD="$(command -v kmod)"
+copy_at_path "$INNER_ROOT" "$KMOD"
+copy_dependencies "$INNER_ROOT" "$KMOD"
+ln -s "$KMOD" "$INNER_ROOT/sbin/modprobe"
+modules_dir="$(find /usr/lib/modules -mindepth 1 -maxdepth 1 -type d | head -n 1)"
+modules_version="$(basename "$modules_dir")"
+virtio_mmio_module="$(modinfo -k "$modules_version" -n virtio_mmio)"
+copy_at_path "$INNER_ROOT" "$virtio_mmio_module"
+mkdir -p "$INNER_ROOT/lib/modules/$modules_version"
+for index in modules.alias modules.alias.bin modules.builtin modules.builtin.alias.bin \
+    modules.builtin.bin modules.builtin.modinfo modules.dep modules.dep.bin \
+    modules.devname modules.order modules.softdep modules.symbols \
+    modules.symbols.bin modules.weakdep; do
+    if test -f "$modules_dir/$index"; then
+        cp "$modules_dir/$index" "$INNER_ROOT/lib/modules/$modules_version/$index"
+    fi
+done
+
+cp "$ROOT/inner/init" "$INNER_ROOT/init"
+cp "$ROOT/inner/agent/pi-evolve" "$INNER_ROOT/agent/pi-evolve"
+chmod 0755 "$INNER_ROOT/init" "$INNER_ROOT/agent/pi-evolve"
+
+if test -n "$PI_ROOT"; then
+    test -x "$PI_ROOT/bin/pi" || {
+        echo "build-inner-initramfs: EVOLVER_PI_ROOT lacks executable bin/pi" >&2
+        exit 1
+    }
+    mkdir -p "$INNER_ROOT/opt/pi"
+    cp -a "$PI_ROOT/." "$INNER_ROOT/opt/pi/"
+    copy_dependencies "$INNER_ROOT" "$PI_ROOT/bin/node"
+    BASH="$(command -v bash)"
+    copy_at_path "$INNER_ROOT" "$BASH"
+    copy_dependencies "$INNER_ROOT" "$BASH"
+    ln -s "$BASH" "$INNER_ROOT/bin/bash"
+    mkdir -p "$INNER_ROOT/usr/bin"
+    ln -s ../../bin/env "$INNER_ROOT/usr/bin/env"
+    if test -f /etc/ssl/certs/ca-certificates.crt; then
+        mkdir -p "$INNER_ROOT/etc/ssl/certs"
+        cp /etc/ssl/certs/ca-certificates.crt "$INNER_ROOT/etc/ssl/certs/"
+    fi
+fi
+
+(
+    cd "$INNER_ROOT"
+    find . -print0 | "$CPIO" --null --create --format=newc --owner=0:0 2>/dev/null |
+        gzip -9
+) > "$DIST/evolver-inner.cpio.gz"
+
+echo "built $DIST/evolver-inner.cpio.gz"

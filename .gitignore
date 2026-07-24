@@ -1,0 +1,7 @@
+build/
+dist/
+downloads/
+*.log
+__pycache__/
+*.pyc
+.local-pi-config/

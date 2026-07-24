@@ -1,0 +1,143 @@
+#!/bin/sh
+set -eu
+
+PATH=/opt/pi/bin:/bin:/sbin:/usr/bin
+export PATH
+
+SOURCE="${EVOLVER_SOURCE_ROOT:-/source/linux}"
+PROPOSAL=/proposal
+MEMORY=/memory
+current="${EVOLVER_VERSION:?missing EVOLVER_VERSION}"
+next=$((current + 1))
+scenario="${EVOLVER_SCENARIO:-pass}"
+backend="${EVOLVER_AGENT_BACKEND:-auto}"
+
+test -d "$SOURCE" || {
+    echo "PI_AGENT_ERROR missing-source=$SOURCE"
+    exit 66
+}
+test -f "$MEMORY/identity" || {
+    echo "PI_AGENT_ERROR missing-identity"
+    exit 66
+}
+identity="$(cat "$MEMORY/identity")"
+case "$identity" in ''|*[!a-zA-Z0-9._-]*) echo "PI_AGENT_ERROR invalid-identity"; exit 66 ;; esac
+
+echo "PI_AGENT_START identity=$identity parent=$current successor=$next runtime=inner-linux"
+if test -f "$SOURCE/Makefile" && test -f "$SOURCE/Kconfig" && \
+   test -f "$SOURCE/kernel/Makefile"; then
+    source_kind=kernel.org
+else
+    source_kind=transport-fixture
+fi
+echo "PI_SOURCE kind=$source_kind root=$SOURCE"
+printf 'parent=%s successor=%s scenario=%s\n' "$current" "$next" "$scenario" >> "$MEMORY/journal"
+
+prompt="Evolve Linux generation $current into generation $next. The complete kernel source and the running evolvable harness are under $SOURCE; the harness path is .evolver/harness/pi-evolve. Work only in $SOURCE. Preserve bootability. Set .evolver-version to $next. Record every intentionally changed path, including .evolver-version, in $PROPOSAL/changed-paths, one safe relative path per line. Do not build, promote, or access nucleus state; kernel 1 owns those decisions."
+
+if test "$backend" = auto; then
+    if test -x /opt/pi/bin/pi; then
+        backend=pi
+    else
+        backend=fixture
+    fi
+fi
+
+case "$backend" in
+pi)
+    test -x /opt/pi/bin/pi || {
+        echo "PI_AGENT_ERROR missing-pi-runtime"
+        exit 67
+    }
+    provider="$(cat "$MEMORY/pi/provider" 2>/dev/null || true)"
+    model="$(cat "$MEMORY/pi/model" 2>/dev/null || true)"
+    case "$provider" in ''|*[!a-zA-Z0-9._/-]*) echo "PI_AGENT_ERROR invalid-provider"; exit 67 ;; esac
+    case "$model" in ''|*[!a-zA-Z0-9._/-]*) echo "PI_AGENT_ERROR invalid-model"; exit 67 ;; esac
+    echo "PI_AGENT_BACKEND backend=pi provider=$provider model=$model"
+    mkdir -p "$MEMORY/pi" "$MEMORY/sessions"
+    cd "$SOURCE"
+    if test -f "$MEMORY/pi/health-url"; then
+        health_url="$(cat "$MEMORY/pi/health-url")"
+        case "$health_url" in http://[a-zA-Z0-9._:/-]*) ;; *) echo "PI_AGENT_ERROR invalid-health-url"; exit 67 ;; esac
+        NODE_OPTIONS="${NODE_OPTIONS:---max-old-space-size=160}" \
+            /opt/pi/bin/node -e \
+            'fetch(process.argv[1]).then(r => { if (!r.ok) throw Error(`status=${r.status}`); return r.text() }).then(() => console.log("PI_MODEL_NETWORK ready=true")).catch(e => { console.error(e); process.exit(1) })' \
+            "$health_url"
+    fi
+    PI_CODING_AGENT_DIR="$MEMORY/pi" PI_CODING_AGENT_SESSION_DIR="$MEMORY/sessions" \
+        PI_OFFLINE="${PI_OFFLINE:-1}" NODE_OPTIONS="${NODE_OPTIONS:---max-old-space-size=160}" \
+        /opt/pi/bin/pi --provider "$provider" --model "$model" --no-session \
+        --approve --no-extensions --no-skills --no-prompt-templates \
+        --tools read,bash,edit,write,grep,find,ls --print "$prompt"
+    ;;
+fixture)
+    # Offline transport fixture. It edits the same source mount and emits the
+    # same proposal as Pi, but makes no claim to be an AI model.
+    echo "PI_AGENT_BACKEND backend=deterministic-fixture"
+    target=kernel/evolver_workload.c
+    test -f "$SOURCE/$target" || {
+        echo "PI_AGENT_ERROR missing-fixture-target=$target"
+        exit 67
+    }
+    behavior=0
+    case "$scenario" in
+        pass) behavior=0 ;;
+        hang) behavior=1 ;;
+        panic) behavior=2 ;;
+        corrupt) behavior=0 ;;
+        *) echo "PI_AGENT_ERROR invalid-scenario=$scenario"; exit 67 ;;
+    esac
+    sed "s/^#define EVOLVER_GENERATION .*/#define EVOLVER_GENERATION $next/; \
+         s/^#define EVOLVER_BEHAVIOR .*/#define EVOLVER_BEHAVIOR $behavior/" \
+        "$SOURCE/$target" > "$SOURCE/$target.next"
+    mv "$SOURCE/$target.next" "$SOURCE/$target"
+    printf '%s\n' "$next" > "$SOURCE/.evolver-version"
+    printf '%s\n%s\n' .evolver-version "$target" > "$PROPOSAL/changed-paths"
+    ;;
+*)
+    echo "PI_AGENT_ERROR invalid-backend=$backend"
+    exit 67
+    ;;
+esac
+
+test -s "$PROPOSAL/changed-paths" || {
+    echo "PI_AGENT_ERROR missing-changed-paths"
+    exit 68
+}
+
+count=0
+: > "$PROPOSAL/files.sha256"
+while IFS= read -r path; do
+    case "$path" in
+        ''|/*|../*|*/../*|*/..|*'//'*) echo "PI_AGENT_ERROR unsafe-path=$path"; exit 69 ;;
+    esac
+    test -f "$SOURCE/$path" || {
+        echo "PI_AGENT_ERROR missing-change=$path"
+        exit 69
+    }
+    hash="$(sha256sum "$SOURCE/$path" | sed 's/ .*//')"
+    printf '%s  %s\n' "$hash" "$path" >> "$PROPOSAL/files.sha256"
+    count=$((count + 1))
+    test "$count" -le 128 || {
+        echo "PI_AGENT_ERROR too-many-paths"
+        exit 69
+    }
+done < "$PROPOSAL/changed-paths"
+test "$count" -gt 0 || exit 69
+
+files_hash="$(sha256sum "$PROPOSAL/files.sha256" | sed 's/ .*//')"
+if test "$scenario" = corrupt; then
+    files_hash=0000000000000000000000000000000000000000000000000000000000000000
+fi
+{
+    echo "format=1"
+    echo "parent=$current"
+    echo "version=$next"
+    echo "agent_id=$identity"
+    echo "changed_paths=$count"
+    echo "files_manifest_sha256=$files_hash"
+    echo "build=linux-bzimage"
+    echo "tests=boot,userspace-workload,watchdog"
+} > "$PROPOSAL/manifest"
+sync
+echo "PI_AGENT_PROPOSE version=$next changed_paths=$count manifest_sha256=$files_hash"

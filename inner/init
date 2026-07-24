@@ -1,0 +1,152 @@
+#!/bin/sh
+set -eu
+
+PATH=/bin:/sbin
+export PATH
+
+say()
+{
+    echo "$*"
+}
+
+fatal()
+{
+    say "INNER_FATAL $*"
+    sync
+    poweroff -f
+    while :; do sleep 60; done
+}
+
+cmdline_value()
+{
+    wanted="$1"
+    fallback="$2"
+    for option in $(cat /proc/cmdline); do
+        case "$option" in
+            "$wanted"=*) echo "${option#*=}"; return ;;
+        esac
+    done
+    echo "$fallback"
+}
+
+mount_runtime()
+{
+    mount -t devtmpfs devtmpfs /dev || fatal mount-dev
+    mount -t proc proc /proc || fatal mount-proc
+    mount -t sysfs sysfs /sys || fatal mount-sys
+    mkdir -p /source /proposal /memory /tmp
+    chmod 1777 /tmp
+    # Distribution kernels commonly build the microvm transport as a module.
+    # Purpose-built generation kernels select it built-in.
+    release="$(cat /proc/sys/kernel/osrelease)"
+    if test -d "/lib/modules/$release" && test -x /sbin/modprobe; then
+        modprobe virtio_mmio || fatal module-virtio-mmio
+    fi
+}
+
+wait_for_device()
+{
+    device="$1"
+    attempts=0
+    while test ! -b "$device"; do
+        attempts=$((attempts + 1))
+        test "$attempts" -lt 50 || fatal "missing-device=$device"
+        sleep 1
+    done
+}
+
+mount_devices()
+{
+    for device in /dev/vda /dev/vdb /dev/vdc; do
+        wait_for_device "$device"
+    done
+    mount -t ext4 -o rw,nodev,nosuid /dev/vda /source || fatal mount-source
+    mount -t ext4 -o rw,nodev,nosuid,noexec /dev/vdb /proposal || fatal mount-proposal
+    mount -t ext4 -o rw,nodev,nosuid,noexec /dev/vdc /memory || fatal mount-memory
+}
+
+configure_network()
+{
+    test -d /sys/class/net/eth0 || return 0
+    ip link set eth0 up || return 1
+    ip addr add 10.0.2.15/24 dev eth0 2>/dev/null || true
+    ip route add default via 10.0.2.2 dev eth0 2>/dev/null || true
+    mkdir -p /etc
+    printf '%s\n' 'nameserver 10.0.2.3' > /etc/resolv.conf
+    say "INNER_NETWORK interface=eth0 mode=qemu-user"
+}
+
+shutdown_inner()
+{
+    sync
+    umount /memory 2>/dev/null || true
+    umount /proposal 2>/dev/null || true
+    umount /source 2>/dev/null || true
+    say "INNER_HALT version=$VERSION"
+    poweroff -f
+    while :; do sleep 60; done
+}
+
+mount_runtime
+
+# The initramfs intentionally has no swap. V8 reserves a large sparse virtual
+# code range during startup, so allow reservation based on address space rather
+# than the guest's small physical-memory heuristic.
+echo 1 > /proc/sys/vm/overcommit_memory || fatal enable-memory-overcommit
+
+VERSION="$(cmdline_value evolver.version 1)"
+MODE="$(cmdline_value evolver.mode normal)"
+SCENARIO="$(cmdline_value evolver.scenario pass)"
+AGENT_BACKEND="$(cmdline_value evolver.agent auto)"
+case "$VERSION" in ''|*[!0-9]*) fatal "invalid-version=$VERSION" ;; esac
+case "$MODE" in normal|probation|recovery|shell) ;; *) fatal "invalid-mode=$MODE" ;; esac
+case "$SCENARIO" in pass|panic|hang|corrupt) ;; *) fatal "invalid-scenario=$SCENARIO" ;; esac
+case "$AGENT_BACKEND" in auto|pi|fixture) ;; *) fatal "invalid-agent=$AGENT_BACKEND" ;; esac
+
+say "INNER_LINUX_BOOT pid=$$ version=$VERSION mode=$MODE"
+mount_devices
+configure_network || fatal configure-network
+say "EVOLVER_UI ready kernel=inner-linux version=$VERSION shell=/bin/sh"
+say "INNER_WORKLOAD version=$VERSION ok"
+
+case "$MODE" in
+    normal)
+        if test -f /source/linux/Makefile; then
+            SOURCE_ROOT=/source/linux
+        elif test -f /source/Makefile; then
+            SOURCE_ROOT=/source
+        else
+            SOURCE_ROOT=/source/linux
+        fi
+        if test -x "$SOURCE_ROOT/.evolver/harness/pi-evolve"; then
+            AGENT="$SOURCE_ROOT/.evolver/harness/pi-evolve"
+            say "PI_HARNESS source=writable-kernel-tree path=.evolver/harness/pi-evolve"
+        else
+            AGENT=/agent/pi-evolve
+            say "PI_HARNESS source=initramfs-fallback path=/agent/pi-evolve"
+        fi
+        EVOLVER_VERSION="$VERSION" EVOLVER_SCENARIO="$SCENARIO" \
+            EVOLVER_AGENT_BACKEND="$AGENT_BACKEND" EVOLVER_SOURCE_ROOT="$SOURCE_ROOT" \
+            "$AGENT" || fatal "agent-status=$?"
+        ;;
+    probation)
+        if test -f /source/linux/.evolver-version; then
+            version_file=/source/linux/.evolver-version
+        else
+            version_file=/source/.evolver-version
+        fi
+        test -f "$version_file" || fatal probation-source-version
+        test "$(cat "$version_file")" = "$VERSION" ||
+            fatal probation-version-mismatch
+        say "PROBATION_WORKLOAD version=$VERSION ok"
+        ;;
+    recovery)
+        say "GENERATION_RESTORED version=$VERSION"
+        ;;
+    shell)
+        say "INNER_SHELL interactive=true"
+        /bin/sh </dev/console >/dev/console 2>&1 || true
+        ;;
+esac
+
+shutdown_inner

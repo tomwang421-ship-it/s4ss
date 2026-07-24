@@ -1,0 +1,45 @@
+#!/bin/sh
+set -eu
+
+ROOT="$(CDPATH= cd -- "$(dirname "$0")/.." && pwd)"
+SOURCE="${EVOLVER_LINUX_SOURCE:-$ROOT/build/linux-source}"
+OUTPUT="${EVOLVER_SOURCE_IMAGE:-$ROOT/dist/evolver-source.img}"
+SIZE="${EVOLVER_SOURCE_IMAGE_SIZE:-2300M}"
+
+test -f "$SOURCE/Makefile" && test -f "$SOURCE/kernel/evolver_workload.c" || {
+    echo "build-source-image: prepared full Linux source is missing" >&2
+    exit 1
+}
+test -f "$ROOT/dist/evolver-seed-kernel.config" || {
+    echo "build-source-image: resolved seed config is missing" >&2
+    exit 1
+}
+if ! cmp -s "$ROOT/dist/evolver-seed-kernel.config" "$SOURCE/.evolver-config"; then
+    cp "$ROOT/dist/evolver-seed-kernel.config" "$SOURCE/.evolver-config"
+fi
+mkdir -p "$SOURCE/.evolver/harness"
+if ! cmp -s "$ROOT/inner/agent/pi-evolve" "$SOURCE/.evolver/harness/pi-evolve"; then
+    cp "$ROOT/inner/agent/pi-evolve" "$SOURCE/.evolver/harness/pi-evolve"
+fi
+chmod 0755 "$SOURCE/.evolver/harness/pi-evolve"
+test -f "$SOURCE/.evolver-build/arch/x86/boot/bzImage" || {
+    echo "build-source-image: trusted seed build cache is missing" >&2
+    exit 1
+}
+if test -f "$OUTPUT" && test "$OUTPUT" -nt "$SOURCE/kernel/evolver_workload.c" && \
+   test "$OUTPUT" -nt "$SOURCE/kernel/Makefile" && \
+   test "$OUTPUT" -nt "$SOURCE/.evolver-config" && \
+   test "$OUTPUT" -nt "$SOURCE/.evolver/harness/pi-evolve" && \
+   debugfs -R 'stat /.evolver-build/arch/x86/boot/bzImage' "$OUTPUT" 2>/dev/null | grep -q '^Inode:'; then
+    echo "using full Linux source image at $OUTPUT"
+    exit 0
+fi
+
+mkdir -p "$(dirname "$OUTPUT")"
+temporary="$OUTPUT.next"
+rm -f "$temporary"
+truncate -s "$SIZE" "$temporary"
+mkfs.ext4 -q -F -L EVOLVER_SOURCE -d "$SOURCE" "$temporary"
+mv "$temporary" "$OUTPUT"
+echo "built full Linux source device:"
+du -h "$OUTPUT"

@@ -1,0 +1,91 @@
+#!/bin/sh
+set -eu
+
+ROOT="$(CDPATH= cd -- "$(dirname "$0")/.." && pwd)"
+SOURCE_TREE="${EVOLVER_LINUX_SOURCE:-$ROOT/build/linux-source}"
+TMP="$(mktemp -d "${TMPDIR:-/tmp}/evolver-pi-agent.XXXXXX")"
+SERVER_PID=
+cleanup()
+{
+    if test -n "$SERVER_PID"; then
+        kill "$SERVER_PID" 2>/dev/null || true
+        wait "$SERVER_PID" 2>/dev/null || true
+    fi
+    rm -rf "$TMP"
+}
+trap cleanup EXIT HUP INT TERM
+
+assert_marker()
+{
+    marker="$1"
+    file="$2"
+    grep -Fq "$marker" "$file" || {
+        echo "test-pi-agent-qemu: missing marker: $marker" >&2
+        cat "$file" >&2
+        if test -f "$TMP/model.log" && test "$file" != "$TMP/model.log"; then
+            echo "test-pi-agent-qemu: mock model log:" >&2
+            cat "$TMP/model.log" >&2
+        fi
+        exit 1
+    }
+}
+
+test -x "$ROOT/build/pi-root/bin/pi" || {
+    echo "test-pi-agent-qemu: real Pi runtime is missing" >&2
+    exit 1
+}
+test -f "$SOURCE_TREE/Makefile" && test -x "$SOURCE_TREE/.evolver/harness/pi-evolve" || {
+    echo "test-pi-agent-qemu: prepared Linux source or writable harness is missing" >&2
+    exit 1
+}
+
+mkdir -p "$TMP/proposal" "$TMP/memory/pi"
+cp -a "$ROOT/tests/pi-memory/pi/." "$TMP/memory/pi/"
+printf '%s\n' evolver-pi-0001 > "$TMP/memory/identity"
+: > "$TMP/memory/journal"
+
+truncate -s 2300M "$TMP/source.img"
+truncate -s 16M "$TMP/proposal.img"
+truncate -s 32M "$TMP/memory.img"
+mkfs.ext4 -q -F -d "$SOURCE_TREE" "$TMP/source.img"
+mkfs.ext4 -q -F -d "$TMP/proposal" "$TMP/proposal.img"
+mkfs.ext4 -q -F -d "$TMP/memory" "$TMP/memory.img"
+
+python3 "$ROOT/tests/mock_openai.py" --port 18080 > "$TMP/model.log" 2>&1 &
+SERVER_PID=$!
+attempts=0
+until curl --fail --silent http://127.0.0.1:18080/health >/dev/null; do
+    attempts=$((attempts + 1))
+    test "$attempts" -lt 50 || {
+        echo "test-pi-agent-qemu: mock model failed to start" >&2
+        cat "$TMP/model.log" >&2
+        exit 1
+    }
+    sleep 1
+done
+
+status=0
+EVOLVER_AGENT_BACKEND=pi timeout 180s "$ROOT/scripts/run-inner-qemu" \
+    "$TMP/source.img" "$TMP/proposal.img" "$TMP/memory.img" normal pass \
+    > "$TMP/inner.log" 2>&1 || status=$?
+if test "$status" -ne 0; then
+    echo "test-pi-agent-qemu: QEMU failed with status $status" >&2
+    cat "$TMP/inner.log" >&2
+    cat "$TMP/model.log" >&2
+    exit 1
+fi
+
+assert_marker "PI_HARNESS source=writable-kernel-tree path=.evolver/harness/pi-evolve" "$TMP/inner.log"
+assert_marker "PI_AGENT_BACKEND backend=pi provider=evolver-test model=evolver-fixture" "$TMP/inner.log"
+assert_marker "PI_MODEL_NETWORK ready=true" "$TMP/inner.log"
+assert_marker "PI_AGENT_PROPOSE version=2 changed_paths=2" "$TMP/inner.log"
+assert_marker "MOCK_REQUEST phase=tool model=evolver-fixture" "$TMP/model.log"
+assert_marker "MOCK_REQUEST phase=final model=evolver-fixture" "$TMP/model.log"
+
+debugfs -R 'cat /kernel/evolver_workload.c' "$TMP/source.img" \
+    > "$TMP/evolver_workload.c" 2>/dev/null
+debugfs -R 'cat /manifest' "$TMP/proposal.img" > "$TMP/manifest" 2>/dev/null
+assert_marker "#define EVOLVER_GENERATION 2" "$TMP/evolver_workload.c"
+assert_marker "agent_id=evolver-pi-0001" "$TMP/manifest"
+
+echo "PASS real Pi CLI used a model tool call inside kernel 2 to evolve the full Linux source"

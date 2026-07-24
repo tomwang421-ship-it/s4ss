@@ -1,0 +1,150 @@
+#!/bin/sh
+set -eu
+
+ROOT="$(CDPATH= cd -- "$(dirname "$0")/.." && pwd)"
+BUILD="$ROOT/build"
+DIST="$ROOT/dist"
+SYSTEM_ROOT="$BUILD/system-root"
+SEED_WORK="$BUILD/seed-work"
+OUTER_KERNEL="${EVOLVER_OUTER_KERNEL:-/boot/vmlinuz-linux}"
+if test -f "$ROOT/dist/evolver-seed-kernel"; then
+    default_inner="$ROOT/dist/evolver-seed-kernel"
+else
+    default_inner="$OUTER_KERNEL"
+fi
+INNER_KERNEL="${EVOLVER_INNER_KERNEL:-$default_inner}"
+BUSYBOX="${EVOLVER_BUSYBOX:-/usr/lib/initcpio/busybox}"
+QEMU="${EVOLVER_QEMU:-$(command -v qemu-system-x86_64 2>/dev/null || true)}"
+PI_CONFIG="${EVOLVER_PI_CONFIG:-}"
+
+require_file()
+{
+    test -f "$1" || { echo "build-system: missing file: $1" >&2; exit 1; }
+}
+
+require_command()
+{
+    command -v "$1" >/dev/null 2>&1 || { echo "build-system: missing command: $1" >&2; exit 1; }
+}
+
+copy_at_path()
+{
+    root="$1"
+    source="$2"
+    destination="$root$source"
+    mkdir -p "$(dirname "$destination")"
+    cp -L "$source" "$destination"
+}
+
+copy_dependencies()
+{
+    root="$1"
+    binary="$2"
+    ldd "$binary" | awk '
+        /=> \// { for (i = 1; i <= NF; ++i) if ($i ~ /^\//) print $i }
+        /^\// { print $1 }
+    ' | sort -u | while IFS= read -r dependency; do
+        test -n "$dependency" && copy_at_path "$root" "$dependency"
+    done
+}
+
+require_file "$OUTER_KERNEL"
+require_file "$INNER_KERNEL"
+require_file "$BUSYBOX"
+test -n "$QEMU" || { echo "build-system: qemu-system-x86_64 not found" >&2; exit 1; }
+require_file "$QEMU"
+for command in cpio gzip ldd mkfs.ext4 modinfo; do require_command "$command"; done
+
+"$ROOT/scripts/build-inner-initramfs"
+rm -rf "$SYSTEM_ROOT" "$SEED_WORK"
+mkdir -p "$SYSTEM_ROOT/bin" "$SYSTEM_ROOT/sbin" "$SYSTEM_ROOT/dev"
+mkdir -p "$SYSTEM_ROOT/proc" "$SYSTEM_ROOT/sys" "$SYSTEM_ROOT/run" "$SYSTEM_ROOT/store"
+mkdir -p "$SYSTEM_ROOT/nucleus" "$SYSTEM_ROOT/seed" "$SEED_WORK"
+
+cp "$BUSYBOX" "$SYSTEM_ROOT/bin/busybox"
+chmod 0755 "$SYSTEM_ROOT/bin/busybox"
+copy_dependencies "$SYSTEM_ROOT" "$BUSYBOX"
+for applet in sh cat chmod cp dd echo grep gzip ip kill mkdir mv poweroff printf rm \
+    sed sha256sum sleep sync tar test wc; do
+    ln -s busybox "$SYSTEM_ROOT/bin/$applet"
+done
+
+# The nucleus must copy a multi-gigabyte sparse source block device without
+# materializing its zero extents into tmpfs.
+GNU_CP=/usr/bin/cp
+copy_at_path "$SYSTEM_ROOT" "$GNU_CP"
+copy_dependencies "$SYSTEM_ROOT" "$GNU_CP"
+
+for utility in mount umount; do
+    binary="$(command -v "$utility")"
+    copy_at_path "$SYSTEM_ROOT" "$binary"
+    copy_dependencies "$SYSTEM_ROOT" "$binary"
+    ln -s "$binary" "$SYSTEM_ROOT/bin/$utility"
+done
+
+KMOD="$(command -v kmod)"
+copy_at_path "$SYSTEM_ROOT" "$KMOD"
+copy_dependencies "$SYSTEM_ROOT" "$KMOD"
+ln -s "$KMOD" "$SYSTEM_ROOT/sbin/modprobe"
+
+modules_dir="$(find /usr/lib/modules -mindepth 1 -maxdepth 1 -type d | head -n 1)"
+modules_version="$(basename "$modules_dir")"
+for module in loop virtio_net; do
+    modprobe -S "$modules_version" --show-depends "$module" | \
+        awk '/^insmod \/[^ ]+/ { print $2 }' | while IFS= read -r module_path; do
+            copy_at_path "$SYSTEM_ROOT" "$module_path"
+        done
+done
+mkdir -p "$SYSTEM_ROOT/lib/modules/$modules_version"
+for index in modules.alias modules.alias.bin modules.builtin modules.builtin.alias.bin \
+    modules.builtin.bin modules.builtin.modinfo modules.dep modules.dep.bin \
+    modules.devname modules.order modules.softdep modules.symbols \
+    modules.symbols.bin modules.weakdep; do
+    if test -f "$modules_dir/$index"; then
+        cp "$modules_dir/$index" "$SYSTEM_ROOT/lib/modules/$modules_version/$index"
+    fi
+done
+
+cp "$ROOT/nucleus/evolver-nucleus" "$SYSTEM_ROOT/init"
+chmod 0755 "$SYSTEM_ROOT/init"
+gcc -static -Os -s -Wall -Wextra \
+    -o "$SYSTEM_ROOT/nucleus/isolate" "$ROOT/nucleus/isolate.c"
+cp "$QEMU" "$SYSTEM_ROOT/nucleus/qemu-system-x86_64"
+chmod 0755 "$SYSTEM_ROOT/nucleus/qemu-system-x86_64"
+copy_dependencies "$SYSTEM_ROOT" "$QEMU"
+cp "$ROOT/dist/evolver-inner.cpio.gz" "$SYSTEM_ROOT/nucleus/evolver-inner.cpio.gz"
+mkdir -p "$SYSTEM_ROOT/usr/share/qemu"
+cp -a /usr/share/qemu/. "$SYSTEM_ROOT/usr/share/qemu/"
+
+mkdir -p "$SEED_WORK/proposal" "$SEED_WORK/memory"
+printf '%s\n' evolver-pi-0001 > "$SEED_WORK/memory/identity"
+: > "$SEED_WORK/memory/journal"
+if test -n "$PI_CONFIG"; then
+    test -d "$PI_CONFIG" && test -f "$PI_CONFIG/provider" && test -f "$PI_CONFIG/model" || {
+        echo "build-system: EVOLVER_PI_CONFIG must contain provider and model files" >&2
+        exit 1
+    }
+    mkdir -p "$SEED_WORK/memory/pi"
+    cp -a "$PI_CONFIG/." "$SEED_WORK/memory/pi/"
+    echo "seeded Pi provider configuration from $PI_CONFIG"
+else
+    echo "build-system: no Pi provider configuration seeded; set EVOLVER_PI_CONFIG before running the default Pi backend" >&2
+fi
+
+truncate -s 32M "$SYSTEM_ROOT/seed/proposal-empty.img"
+truncate -s 128M "$SYSTEM_ROOT/seed/agent-memory.img"
+mkfs.ext4 -q -F -d "$SEED_WORK/proposal" "$SYSTEM_ROOT/seed/proposal-empty.img"
+mkfs.ext4 -q -F -d "$SEED_WORK/memory" "$SYSTEM_ROOT/seed/agent-memory.img"
+cp "$INNER_KERNEL" "$SYSTEM_ROOT/seed/generation-1.kernel"
+printf '%s\n' evolver-pi-0001 > "$SYSTEM_ROOT/seed/agent-identity"
+
+cp "$OUTER_KERNEL" "$DIST/evolver-outer-kernel"
+(
+    cd "$SYSTEM_ROOT"
+    find . -print0 | cpio --null --create --format=newc --owner=0:0 2>/dev/null | gzip -9
+) > "$DIST/evolver-system.cpio.gz"
+truncate -s 512M "$DIST/evolver-state.img"
+mkfs.ext4 -q -F -L EVOLVER_STORE "$DIST/evolver-state.img"
+
+echo "built outer system:"
+du -h "$DIST/evolver-outer-kernel" "$DIST/evolver-system.cpio.gz" "$DIST/evolver-state.img"

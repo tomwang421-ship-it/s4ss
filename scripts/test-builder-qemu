@@ -1,0 +1,44 @@
+#!/bin/sh
+set -eu
+
+ROOT="$(CDPATH= cd -- "$(dirname "$0")/.." && pwd)"
+TMP="$(mktemp -d "${TMPDIR:-/tmp}/evolver-builder-test.XXXXXX")"
+cleanup()
+{
+    rm -rf "$TMP"
+}
+trap cleanup EXIT HUP INT TERM
+
+/usr/bin/cp --sparse=always "$ROOT/dist/evolver-source.img" "$TMP/source.img"
+status=0
+timeout 1200s qemu-system-x86_64 \
+    -machine microvm,accel=tcg,pcie=on,acpi=on,pic=off \
+    -cpu qemu64 -m 1536M -smp 2 -nographic -monitor none -no-reboot \
+    -kernel "$ROOT/dist/evolver-seed-kernel" \
+    -initrd "$ROOT/dist/evolver-builder.cpio.gz" \
+    -append 'console=ttyS0 rdinit=/init quiet panic=-1' \
+    -drive "file=$TMP/source.img,format=raw,if=none,id=source,cache=unsafe" \
+    -device virtio-blk-device,drive=source \
+    -drive "file=$ROOT/dist/evolver-toolchain.img,format=raw,if=none,id=toolchain,readonly=on" \
+    -device virtio-blk-device,drive=toolchain \
+    > "$TMP/builder.log" 2>&1 || status=$?
+if test "$status" -ne 0; then
+    echo "test-builder-qemu: QEMU failed with status $status" >&2
+    cat "$TMP/builder.log" >&2
+    exit 1
+fi
+for marker in 'BUILDER_VM_BOOT pid=1' 'BUILDER_START version=1 uid=1000 source=full-linux' \
+    'BUILDER_DONE version=1 sha256=' 'BUILDER_VM_HALT result=success'; do
+    grep -Fq "$marker" "$TMP/builder.log" || {
+        echo "test-builder-qemu: missing marker: $marker" >&2
+        cat "$TMP/builder.log" >&2
+        exit 1
+    }
+done
+debugfs -R "dump /.evolver-build/arch/x86/boot/bzImage $TMP/candidate" \
+    "$TMP/source.img" >/dev/null 2>&1
+file "$TMP/candidate" | grep -Fq 'Linux kernel x86 boot executable' || {
+    file "$TMP/candidate" >&2
+    exit 1
+}
+echo "PASS isolated uid-1000 builder compiled a real Linux bzImage inside QEMU"

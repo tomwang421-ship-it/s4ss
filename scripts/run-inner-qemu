@@ -1,0 +1,60 @@
+#!/bin/sh
+set -eu
+
+usage()
+{
+    echo "usage: scripts/run-inner-qemu SOURCE_IMAGE PROPOSAL_IMAGE MEMORY_IMAGE [MODE] [SCENARIO]" >&2
+}
+
+if test "$#" -lt 3 || test "$#" -gt 5; then
+    usage
+    exit 64
+fi
+
+ROOT="$(CDPATH= cd -- "$(dirname "$0")/.." && pwd)"
+SOURCE="$1"
+PROPOSAL="$2"
+MEMORY="$3"
+MODE="${4:-normal}"
+SCENARIO="${5:-pass}"
+if test -f "$ROOT/dist/evolver-seed-kernel"; then
+    default_kernel="$ROOT/dist/evolver-seed-kernel"
+else
+    default_kernel=/boot/vmlinuz-linux
+fi
+KERNEL="${EVOLVER_INNER_KERNEL:-$default_kernel}"
+INITRAMFS="${EVOLVER_INNER_INITRAMFS:-$ROOT/dist/evolver-inner.cpio.gz}"
+QEMU="${EVOLVER_QEMU:-qemu-system-x86_64}"
+AGENT_BACKEND="${EVOLVER_AGENT_BACKEND:-fixture}"
+MEMORY_SIZE="${EVOLVER_INNER_MEMORY:-512M}"
+
+for image in "$SOURCE" "$PROPOSAL" "$MEMORY" "$KERNEL" "$INITRAMFS"; do
+    test -f "$image" || {
+        echo "run-inner-qemu: missing file: $image" >&2
+        exit 1
+    }
+done
+case "$MODE" in normal|probation|recovery|shell) ;; *) usage; exit 64 ;; esac
+case "$SCENARIO" in pass|panic|hang|corrupt) ;; *) usage; exit 64 ;; esac
+case "$AGENT_BACKEND" in auto|pi|fixture) ;; *) echo "invalid agent backend: $AGENT_BACKEND" >&2; exit 64 ;; esac
+case "$MEMORY_SIZE" in *[!0-9MG]*) echo "invalid inner memory size: $MEMORY_SIZE" >&2; exit 64 ;; esac
+
+exec "$QEMU" \
+    -machine microvm,accel=tcg,pcie=on,acpi=on,pic=off \
+    -cpu qemu64 \
+    -m "$MEMORY_SIZE" \
+    -smp 1 \
+    -nographic \
+    -monitor none \
+    -no-reboot \
+    -kernel "$KERNEL" \
+    -initrd "$INITRAMFS" \
+    -append "console=ttyS0 rdinit=/init quiet panic=-1 evolver.version=1 evolver.mode=$MODE evolver.scenario=$SCENARIO evolver.agent=$AGENT_BACKEND" \
+    -drive "file=$SOURCE,format=raw,if=none,id=source,cache=unsafe" \
+    -device virtio-blk-device,drive=source \
+    -drive "file=$PROPOSAL,format=raw,if=none,id=proposal,cache=unsafe" \
+    -device virtio-blk-device,drive=proposal \
+    -drive "file=$MEMORY,format=raw,if=none,id=memory,cache=unsafe" \
+    -device virtio-blk-device,drive=memory \
+    -netdev user,id=evolver-net \
+    -device virtio-net-device,netdev=evolver-net

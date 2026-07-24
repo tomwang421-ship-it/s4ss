@@ -1,0 +1,59 @@
+#!/bin/sh
+set -eu
+
+ROOT="$(CDPATH= cd -- "$(dirname "$0")/.." && pwd)"
+INITRAMFS="${EVOLVER_SYSTEM_INITRAMFS:-$ROOT/dist/evolver-system.cpio.gz}"
+KERNEL="${EVOLVER_OUTER_KERNEL:-$ROOT/dist/evolver-outer-kernel}"
+QEMU="${EVOLVER_QEMU:-qemu-system-x86_64}"
+SCENARIO="${1:-pass}"
+STATE="${2:-}"
+SOURCE="${EVOLVER_SOURCE_IMAGE:-$ROOT/dist/evolver-source.img}"
+TOOLCHAIN="${EVOLVER_TOOLCHAIN_IMAGE:-$ROOT/dist/evolver-toolchain.img}"
+WATCHDOG="${EVOLVER_WATCHDOG:-150}"
+AGENT_BACKEND="${EVOLVER_AGENT_BACKEND:-pi}"
+if test -r /dev/kvm && test -w /dev/kvm; then
+    default_accel=kvm
+else
+    default_accel=tcg
+fi
+ACCEL="${EVOLVER_OUTER_ACCEL:-$default_accel}"
+case "$SCENARIO" in pass|panic|hang|corrupt|shell) ;; *) echo "invalid scenario: $SCENARIO" >&2; exit 64 ;; esac
+case "$WATCHDOG" in ''|*[!0-9]*) echo "invalid watchdog: $WATCHDOG" >&2; exit 64 ;; esac
+case "$AGENT_BACKEND" in auto|pi|fixture) ;; *) echo "invalid agent backend: $AGENT_BACKEND" >&2; exit 64 ;; esac
+case "$ACCEL" in
+    kvm) CPU=host; ACCEL_ARGS='kvm' ;;
+    tcg) CPU=qemu64; ACCEL_ARGS='tcg,thread=multi' ;;
+    *) echo "invalid outer accelerator: $ACCEL" >&2; exit 64 ;;
+esac
+
+temporary=
+test -f "$SOURCE" || { echo "missing source image: $SOURCE" >&2; exit 1; }
+test -f "$TOOLCHAIN" || { echo "missing toolchain image: $TOOLCHAIN" >&2; exit 1; }
+if test -z "$STATE"; then
+    temporary="$(mktemp "${TMPDIR:-/tmp}/evolver-state.XXXXXX.img")"
+    cp "$ROOT/dist/evolver-state.img" "$temporary"
+    STATE="$temporary"
+fi
+cleanup()
+{
+    test -z "$temporary" || rm -f "$temporary"
+}
+trap cleanup EXIT HUP INT TERM
+
+"$QEMU" \
+    -machine q35 \
+    -accel "$ACCEL_ARGS" \
+    -cpu "$CPU" \
+    -m 4096M \
+    -smp 2 \
+    -nographic \
+    -monitor none \
+    -no-reboot \
+    -kernel "$KERNEL" \
+    -initrd "$INITRAMFS" \
+    -append "console=ttyS0 rdinit=/init quiet panic=-1 evolver.scenario=$SCENARIO evolver.watchdog=$WATCHDOG evolver.agent=$AGENT_BACKEND" \
+    -netdev user,id=outer-net,net=10.10.0.0/24,dhcpstart=10.10.0.15 \
+    -device virtio-net-pci,netdev=outer-net \
+    -drive "file=$STATE,format=raw,if=virtio,cache=unsafe" \
+    -drive "file=$SOURCE,format=raw,if=virtio,readonly=on" \
+    -drive "file=$TOOLCHAIN,format=raw,if=virtio,readonly=on"

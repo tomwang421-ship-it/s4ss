@@ -1,0 +1,51 @@
+#!/bin/sh
+set -eu
+
+ROOT="$(CDPATH= cd -- "$(dirname "$0")/.." && pwd)"
+BUILD_ROOT="$ROOT/build/builder-initramfs-root"
+OUTPUT="$ROOT/dist/evolver-builder.cpio.gz"
+BUSYBOX="${EVOLVER_BUSYBOX:-/usr/lib/initcpio/busybox}"
+
+copy_at_path()
+{
+    source="$1"
+    destination="$BUILD_ROOT$source"
+    mkdir -p "$(dirname "$destination")"
+    cp -L "$source" "$destination"
+}
+
+copy_dependencies()
+{
+    binary="$1"
+    ldd "$binary" | awk '
+        /=> \// { for (i = 1; i <= NF; ++i) if ($i ~ /^\//) print $i }
+        /^\// { print $1 }
+    ' | sort -u | while IFS= read -r dependency; do
+        test -n "$dependency" && copy_at_path "$dependency"
+    done
+}
+
+rm -rf "$BUILD_ROOT"
+mkdir -p "$BUILD_ROOT/bin" "$BUILD_ROOT/dev" "$BUILD_ROOT/proc"
+mkdir -p "$BUILD_ROOT/sys" "$BUILD_ROOT/source" "$BUILD_ROOT/builder"
+cp "$BUSYBOX" "$BUILD_ROOT/bin/busybox"
+chmod 0755 "$BUILD_ROOT/bin/busybox"
+copy_dependencies "$BUSYBOX"
+for applet in sh cat echo mkdir poweroff sleep sync test; do
+    ln -s busybox "$BUILD_ROOT/bin/$applet"
+done
+for utility in mount umount; do
+    binary="$(command -v "$utility")"
+    copy_at_path "$binary"
+    copy_dependencies "$binary"
+    ln -s "$binary" "$BUILD_ROOT/bin/$utility"
+done
+gcc -static -Os -s -Wall -Wextra -o "$BUILD_ROOT/isolate" "$ROOT/nucleus/isolate.c"
+cp "$ROOT/builder/init" "$BUILD_ROOT/init"
+chmod 0755 "$BUILD_ROOT/init"
+(
+    cd "$BUILD_ROOT"
+    find . -print0 | cpio --null --create --format=newc --owner=0:0 2>/dev/null | gzip -9
+) > "$OUTPUT"
+echo "built $OUTPUT"
+

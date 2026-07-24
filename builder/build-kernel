@@ -1,0 +1,44 @@
+#!/bin/sh
+set -eu
+
+PATH=/bin:/usr/bin
+export PATH
+SOURCE=/work
+OUTPUT=/work/.evolver-build
+VERSION="${EVOLVER_CANDIDATE_VERSION:?missing candidate version}"
+
+test -f "$SOURCE/Makefile" && test -f "$SOURCE/.evolver-config" || {
+    echo "BUILDER_ERROR invalid-source"
+    exit 66
+}
+case "$VERSION" in ''|*[!0-9]*) echo "BUILDER_ERROR invalid-version"; exit 66 ;; esac
+
+echo "BUILDER_START version=$VERSION uid=$(id -u) source=full-linux"
+test -d "$OUTPUT" || {
+    echo "BUILDER_ERROR missing-owned-output-directory"
+    exit 66
+}
+if test "${EVOLVER_CLEAN_BUILD:-1}" = 1; then
+    rm -rf "$OUTPUT"/* "$OUTPUT"/.[!.]* "$OUTPUT"/..?* 2>/dev/null || true
+    test -d /seed-build-cache || {
+        echo "BUILDER_ERROR missing-trusted-seed-cache"
+        exit 66
+    }
+    # This cache is supplied by the read-only builder image, not by the
+    # agent-writable source disk. Kbuild still recompiles changed inputs.
+    cp -a /seed-build-cache/. "$OUTPUT/"
+fi
+cp "$SOURCE/.evolver-config" "$OUTPUT/.config"
+
+make -s -C "$SOURCE" O="$OUTPUT" CC=/usr/bin/gcc HOSTCC=/usr/bin/gcc olddefconfig
+make -s -C "$SOURCE" O="$OUTPUT" CC=/usr/bin/gcc HOSTCC=/usr/bin/gcc \
+    -j "${EVOLVER_BUILD_JOBS:-2}" bzImage
+
+test -s "$OUTPUT/arch/x86/boot/bzImage" || {
+    echo "BUILDER_ERROR missing-bzimage"
+    exit 67
+}
+hash="$(sha256sum "$OUTPUT/arch/x86/boot/bzImage" | sed 's/ .*//')"
+printf '%s\n' "$hash" > "$OUTPUT/bzImage.sha256"
+sync
+echo "BUILDER_DONE version=$VERSION sha256=$hash"
